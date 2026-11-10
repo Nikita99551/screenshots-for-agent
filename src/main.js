@@ -6,9 +6,10 @@ const {
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const { pathToFileURL } = require('url');
 
 // Горячие клавиши по умолчанию; свои хранятся в settings.json (настраиваются в панели).
-const DEFAULT_HOTKEYS = { capture: 'CommandOrControl+Shift+S', panel: 'CommandOrControl+Shift+D', voice: 'Control+Space' };
+const DEFAULT_HOTKEYS = { capture: 'CommandOrControl+Shift+S', panel: 'CommandOrControl+Shift+D', copy: 'Control+Alt+S', voice: 'Control+Space' };
 const HISTORY_LIMIT = 30;
 // Словарь замен после распознавания речи: «что = на что», звёздочка — любое окончание слова.
 const DEFAULT_DICTIONARY = [
@@ -198,7 +199,8 @@ function helperShot(rect, flush = 0) {
   });
 }
 
-// Снимок экрана как сырые пиксели BGRA. Сначала быстрый помощник, при сбое — средства Electron.
+// Снимок экрана: помощник пишет сырые пиксели RGBA в файл, окно читает его само (без пересылки 15 МБ между процессами).
+// При сбое помощника — средства Electron (BGRA), пиксели пересылаются.
 async function grabDisplay(display) {
   const t0 = now();
   try {
@@ -211,9 +213,8 @@ async function grabDisplay(display) {
     if (hidePanel) panelWin.setOpacity(0);
     let r;
     try { r = await helperShot(phys, hidePanel ? 2 : 0); } finally { if (hidePanel) panelWin.setOpacity(1); }
-    const raw = fs.readFileSync(rawShotFile);
     log(`grab helper ${r.width}x${r.height} blt=${r.ms}ms total=${now() - t0}ms`);
-    return { raw, width: r.width, height: r.height };
+    return { file: rawShotFile, width: r.width, height: r.height };
   } catch (e) {
     log(`grab helper failed (${e.message}), fallback`);
   }
@@ -302,6 +303,9 @@ function createCaptureWin() {
     alwaysOnTop: true,
     show: false,
     title: 'Снимок',
+    // «Окно-инструмент» (WS_EX_TOOLWINDOW): иначе Chromium-программы под ним (Figma, Claude, браузеры)
+    // считают себя закрытыми, выгружают отрисовку и после снимка 2–5 с перерисовываются заново.
+    type: 'toolbar',
     backgroundColor: '#000000',
     webPreferences: { preload, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
@@ -348,7 +352,9 @@ async function startCapture(editItem) {
       payload = { mode: 'edit', item: editItem, image: readShotDataUrl(editItem.id), index: queue.indexOf(editItem) + 1 };
     } else {
       const g = await grabDisplay(display);
-      payload = { mode: 'select', raw: g.raw, width: g.width, height: g.height, scaleFactor: display.scaleFactor || 1, index: queue.length + 1 };
+      payload = { mode: 'select', width: g.width, height: g.height, scaleFactor: display.scaleFactor || 1, index: queue.length + 1 };
+      // адрес с меткой времени: иначе окно возьмёт из кэша прошлый снимок
+      if (g.file) payload.rawUrl = `${pathToFileURL(g.file).href}?${Date.now()}`; else payload.raw = g.raw;
     }
   } catch (e) {
     captureOpen = false;
@@ -362,6 +368,7 @@ async function startCapture(editItem) {
   captureWin.setBounds(display.bounds);
   if (SELFTEST) captureWin.showInactive(); else captureWin.show();
   payload.voiceKey = hotkeys().voice;
+  payload.sentAt = Date.now();
   captureWin.webContents.send('capture:init', payload);
   captureShowTimer = setTimeout(revealCapture, 1200); // страховка, если окно не ответило
 }
@@ -555,14 +562,46 @@ ipcMain.handle('capture:save', async (_e, data) => {
   saveQueue();
   broadcastQueue();
   log(`save ${data.png ? Math.round(data.png.byteLength / 1024) + 'KB' : 'edit'} main=${now() - t0}ms`);
+  // «Скопировать всё» нажали прямо в редакторе: снимок сохранён и уже в очереди — копируем серию
+  if (copyAfterSave) { copyAfterSave = false; sendCopyAll(); }
   return item.id;
 });
 
 ipcMain.on('app:log', (_e, msg) => log(`ui: ${String(msg).slice(0, 300)}`));
 
+// ---------- «Скопировать всё» горячей клавишей ----------
+// Серию собирает панель (там же подписи и PNG), поэтому команда уходит ей. Скрытую панель
+// показываем без фокуса: на пилюле видно галочку «скопировано».
+let copyAfterSave = false;
+function sendCopyAll() {
+  if (!panelWin || panelWin.isDestroyed()) return;
+  if (!panelWin.isVisible()) showPanel(false);
+  panelWin.webContents.send('panel:copy-all');
+}
+async function copyFromHotkey() {
+  if (captureOpen && captureWin && !captureWin.isDestroyed()) {
+    // в редакторе: сначала сохранить текущий снимок (как Enter), потом скопировать всё
+    copyAfterSave = true; // до done(): сохранение может прийти раньше ответа executeJavaScript
+    const started = await captureWin.webContents.executeJavaScript("state.mode === 'edit' && !state.saving ? (done(), true) : false").catch(() => false);
+    if (!started) copyAfterSave = false;
+    return;
+  }
+  sendCopyAll();
+}
+
 ipcMain.handle('queue:update', (_e, { id, comment }) => {
   const item = queue.find((q) => q.id === id);
   if (item) { item.comment = comment; saveQueue(); }
+  return true;
+});
+
+// Новый порядок после перетаскивания в панели: список id сверху вниз.
+ipcMain.handle('queue:reorder', (_e, ids) => {
+  if (!Array.isArray(ids)) return false;
+  const pos = new Map(ids.map((id, i) => [id, i]));
+  queue.sort((a, b) => (pos.has(a.id) ? pos.get(a.id) : 1e9) - (pos.has(b.id) ? pos.get(b.id) : 1e9));
+  saveQueue();
+  broadcastQueue();
   return true;
 });
 
@@ -600,16 +639,33 @@ ipcMain.on('queue:edit', (_e, id) => {
   if (item) startCapture(item);
 });
 
-// files: [{ name, dataUrl }], text: строка с комментариями
-// files: [{ name, data: ArrayBuffer PNG }]
+// Каждое копирование — в новую папку export/<время>. Claude Desktop (пакет из Microsoft Store) видит AppData
+// через свою «теневую» копию: если там остался файл с тем же именем, вставлялась старая картинка, а не свежая.
+const EXPORT_KEEP = 10;
+let copyCount = 0; // для самопроверки
+async function newExportDir() {
+  const dir = path.join(exportDir, Date.now().toString(36));
+  await fs.promises.mkdir(dir, { recursive: true });
+  let entries = [];
+  try { entries = await fs.promises.readdir(exportDir, { withFileTypes: true }); } catch { /* папки нет */ }
+  const dirs = entries.filter((d) => d.isDirectory()).map((d) => d.name).sort();
+  const stale = [
+    ...dirs.slice(0, Math.max(0, dirs.length - EXPORT_KEEP)),
+    ...entries.filter((d) => d.isFile() && d.name.endsWith('.png')).map((d) => d.name), // от версий до 0.2.1
+  ];
+  for (const name of stale) await fs.promises.rm(path.join(exportDir, name), { recursive: true, force: true }).catch(() => {});
+  return dir;
+}
+
+// files: [{ name, data: ArrayBuffer PNG }], text: строка с комментариями
 ipcMain.handle('queue:copy', async (_e, { files, text, twoStep }) => {
   const t0 = now();
-  await fs.promises.rm(exportDir, { recursive: true, force: true });
-  await fs.promises.mkdir(exportDir, { recursive: true });
-  const paths = files.map((f) => path.join(exportDir, f.name));
+  const dir = await newExportDir();
+  const paths = files.map((f) => path.join(dir, f.name));
   await Promise.all(files.map((f, i) => fs.promises.writeFile(paths[i], Buffer.from(f.data))));
   const tWrite = now() - t0;
   const res = await copyToClipboard(paths, text);
+  copyCount++;
   if (res.ok && twoStep && text && !SELFTEST) armSecondPaste(text); else disarmSecondPaste();
   log(`copy ${files.length} files: write=${tWrite}ms clipboard=${now() - t0 - tWrite}ms ok=${res.ok}`);
   if (res.ok) {
@@ -617,7 +673,7 @@ ipcMain.handle('queue:copy', async (_e, { files, text, twoStep }) => {
     saveHistory(paths, text, snapshot).then(() => { if (panelWin) panelWin.webContents.send('history:changed'); })
       .catch((e) => log(`history save: ${e.message}`));
   }
-  return { ...res, count: paths.length, folder: exportDir };
+  return { ...res, count: paths.length, folder: dir };
 });
 
 // ---------- история ----------
@@ -648,6 +704,23 @@ ipcMain.handle('history:delete', async (_e, id) => {
   if (!/^[a-z0-9]+$/.test(String(id))) return false;
   await fs.promises.rm(path.join(historyDir, id), { recursive: true, force: true });
   return true;
+});
+ipcMain.handle('history:clear', async () => {
+  await fs.promises.rm(historyDir, { recursive: true, force: true });
+  await fs.promises.mkdir(historyDir, { recursive: true });
+  return true;
+});
+// Сколько места занимает история (байты): показывается рядом с кнопкой «Очистить историю».
+ipcMain.handle('history:size', async () => {
+  let total = 0;
+  let dirs = [];
+  try { dirs = await fs.promises.readdir(historyDir); } catch { return 0; }
+  for (const d of dirs) {
+    let files = [];
+    try { files = await fs.promises.readdir(path.join(historyDir, d)); } catch { continue; }
+    for (const f of files) { try { total += (await fs.promises.stat(path.join(historyDir, d, f))).size; } catch { /* удалён */ } }
+  }
+  return total;
 });
 
 // ---------- настройки ----------
@@ -687,8 +760,8 @@ function accLabel(acc) {
   }).join('+');
 }
 
-const hotkeyHandlers = { capture: () => startCapture(), panel: () => togglePanel() };
-const hotkeyStatus = { capture: false, panel: false };
+const hotkeyHandlers = { capture: () => startCapture(), panel: () => togglePanel(), copy: () => copyFromHotkey() };
+const hotkeyStatus = { capture: false, panel: false, copy: false };
 
 function tryRegister(acc, fn) {
   try { return globalShortcut.register(acc, fn); } catch (e) { log(`hotkey ${acc}: ${e.message}`); return false; }
@@ -697,8 +770,8 @@ function tryRegister(acc, fn) {
 function registerHotkeys() {
   globalShortcut.unregisterAll();
   const hk = hotkeys();
-  for (const name of ['capture', 'panel']) hotkeyStatus[name] = tryRegister(hk[name], hotkeyHandlers[name]);
-  log(`hotkeys: capture=${hk.capture}:${hotkeyStatus.capture} panel=${hk.panel}:${hotkeyStatus.panel}`);
+  for (const name of ['capture', 'panel', 'copy']) hotkeyStatus[name] = tryRegister(hk[name], hotkeyHandlers[name]);
+  log(`hotkeys: ${['capture', 'panel', 'copy'].map((n) => `${n}=${hk[n]}:${hotkeyStatus[n]}`).join(' ')}`);
   if (tray) rebuildTrayMenu();
   return hotkeyStatus;
 }
@@ -811,6 +884,7 @@ function rebuildTrayMenu() {
   const menu = Menu.buildFromTemplate([
     { label: `Новый снимок\t${accLabel(hk.capture)}`, click: () => startCapture() },
     { label: `Показать / скрыть панель\t${accLabel(hk.panel)}`, click: togglePanel },
+    { label: `Скопировать всё для чата\t${accLabel(hk.copy)}`, click: () => copyFromHotkey() },
     { type: 'separator' },
     {
       label: 'Запускать с Windows',
@@ -872,6 +946,7 @@ app.whenReady().then(() => {
   log('start');
   if (!st.capture) notify(`Не удалось занять ${accLabel(hk.capture)}: клавиша занята другой программой. Поменяй её в настройках панели.`);
   if (!st.panel) notify(`Не удалось занять ${accLabel(hk.panel)}. Поменяй клавишу в настройках панели.`);
+  if (!st.copy) notify(`Не удалось занять ${accLabel(hk.copy)} для «Скопировать всё». Поменяй клавишу в настройках панели.`);
   showPanel(false);
 });
 
@@ -902,7 +977,8 @@ async function selfTest() {
       const sf = display.scaleFactor || 1;
       const px = Math.round((20 + PANEL_COMPACT.width / 2) * sf); const py = Math.round((20 + PANEL_COMPACT.height / 2) * sf);
       const i = (py * g.width + px) * 4;
-      result.panelInShot = g.raw[i + 2] > 200 && g.raw[i] > 200 && g.raw[i + 1] < 80;
+      const px4 = g.raw || fs.readFileSync(g.file);
+      result.panelInShot = px4[i + 2] > 200 && px4[i] > 200 && px4[i + 1] < 80;
       panelWin.hide();
       await panelWin.webContents.executeJavaScript("document.body.style.background = ''; document.querySelector('.bar').style.background = ''; true");
     }
@@ -917,6 +993,24 @@ async function selfTest() {
       startCapture();
       await ready;
       result.captureReady.push(now() - t);
+      if (i === 0) {
+        result.adjust = await captureWin.webContents.executeJavaScript(`(() => {
+          adjustOn = true; renderAdjToggle();
+          const c = sel.canvas;
+          const ev = (type, x, y, tgt) => (tgt || window).dispatchEvent(new MouseEvent(type, { clientX: x, clientY: y, button: 0, bubbles: true }));
+          ev('mousedown', 200, 150, c); ev('mousemove', 600, 400); ev('mouseup', 600, 400);
+          const r1 = { ...sel.rect };
+          ev('mousedown', 600, 400, c); ev('mousemove', 800, 500); ev('mouseup', 800, 500);
+          const r2 = { ...sel.rect };
+          ev('mousedown', 400, 300, c); ev('mousemove', 450, 320); ev('mouseup', 450, 320);
+          const r3 = { ...sel.rect };
+          return { r1, r2, r3, bar: !document.querySelector('#selBar').hidden };
+        })()`);
+        await new Promise((r) => setTimeout(r, 150));
+        await selfShot(captureWin, 'select-adjust');
+        await captureWin.webContents.executeJavaScript("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); true");
+        result.adjust.modeAfterEnter = await captureWin.webContents.executeJavaScript('state.mode');
+      }
       // 2. выделить область, написать комментарий, Enter
       await captureWin.webContents.executeJavaScript(`cropAndEdit({ x: 40, y: 40, w: innerWidth - 80 - ${i * 300}, h: innerHeight - 120 - ${i * 150} }); document.querySelector('#comment').value = 'самопроверка ${i + 1}: комментарий средней длины для проверки скорости сохранения'; if (${i} === 0) { const w = strokeWidth(); state.annotations.push({ type: 'rect', x1: 120, y1: 160, x2: 700, y2: 420, color: '#FF3B30', width: w, note: 'сделать кнопку крупнее' }, { type: 'arrow', x1: 1100, y1: 700, x2: 820, y2: 460, color: '#0A84FF', width: w, note: 'убрать лишний отступ' }, { type: 'blur', x1: 900, y1: 120, x2: 1500, y2: 330, color: '#FF3B30', width: w }, { type: 'num', x: 1300, y: 600, color: '#34C759', width: w }, { type: 'rect', x1: 1600, y1: 500, x2: 1900, y2: 700, color: '#FF9500', width: w }); render(); } true`);
       if (i === 0) {
@@ -949,17 +1043,45 @@ async function selfTest() {
     result.copyAll = now() - t;
     result.clipboardFormats = clipboard.availableFormats().join(',');
     result.clipboardFull = clipboard.readText();
+    // повторное копирование кладёт файлы в новую папку: старые имена не должны переиспользоваться
+    await panelWin.webContents.executeJavaScript('copyAll().then(() => true)');
+    result.exportDirs = (await fs.promises.readdir(exportDir, { withFileTypes: true }))
+      .filter((d) => d.isDirectory()).map((d) => `${d.name}:${fs.readdirSync(path.join(exportDir, d.name)).length}`);
     await wait(() => false, 600);
     result.historyEntries = (await readHistory()).length;
     // панель за краем экрана: вкладки «Снимки», «История», «Настройки»
     panelWin.setBounds({ x: -3000, y: 100, width: PANEL_FULL.width, height: PANEL_FULL.height });
     panelWin.showInactive();
     panelWin.webContents.send('panel:expanded', true);
+    await panelWin.webContents.executeJavaScript("setView('shots'); new Promise((r) => setTimeout(() => r(true), 300))");
+    const order0 = queue.map((q) => q.id);
+    await panelWin.webContents.executeJavaScript(`(async () => {
+      const cards = [...document.querySelectorAll('#list .card')];
+      const src = cards[2]; const dst = cards[0];
+      src.querySelector('.num').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      const r = dst.getBoundingClientRect();
+      dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientY: r.top + 2 }));
+      dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientY: r.top + 2 }));
+      src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+      await new Promise((res) => setTimeout(res, 300));
+      return true;
+    })()`);
+    result.reorderOk = queue.map((q) => q.id).join() === [order0[2], order0[0], order0[1]].join();
+    const copies0 = copyCount;
+    copyFromHotkey();
+    await wait(() => copyCount > copies0, 10000);
+    result.copyByHotkey = copyCount - copies0;
     for (const v of ['shots', 'history', 'settings']) {
       await panelWin.webContents.executeJavaScript(`setView('${v}'); true`);
       await new Promise((r) => setTimeout(r, 400));
       await selfShot(panelWin, `panel-${v}`);
     }
+    // «Очистить историю»: два нажатия подряд
+    await panelWin.webContents.executeJavaScript("setView('history'); new Promise((r) => setTimeout(() => { $('#histClear').click(); $('#histClear').click(); setTimeout(() => r(true), 500); }, 300))");
+    result.historyAfterClear = (await readHistory()).length;
+    await selfShot(panelWin, 'panel-history-cleared');
     panelWin.webContents.send('panel:expanded', false);
     panelWin.setBounds({ x: -3000, y: 100, width: PANEL_COMPACT.width, height: PANEL_COMPACT.height });
     await new Promise((r) => setTimeout(r, 300));

@@ -68,7 +68,11 @@
   .empty-list strong { display: block; color: var(--text); font-size: 15px; margin-bottom: 6px; }
 
   .card { background: var(--card); border: 1px solid var(--card-border); border-radius: var(--radius); padding: 8px; display: grid; grid-template-columns: 36px 1fr; gap: 8px; }
-  .card .num { width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700; display: flex; align-items: center; justify-content: center; font-size: 13px; margin-top: 2px; }
+  .card .num { width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700; display: flex; align-items: center; justify-content: center; font-size: 13px; margin-top: 2px; cursor: grab; }
+  /* перетаскивание: за номер или миниатюру; линия показывает, куда встанет снимок */
+  .card.dragging { opacity: .4; }
+  .card.drop-before { box-shadow: 0 -3px 0 var(--accent); }
+  .card.drop-after { box-shadow: 0 3px 0 var(--accent); }
   .card .body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .card .thumb { display: block; width: 100%; max-height: 150px; object-fit: contain; object-position: left; border-radius: 6px; background: #000; cursor: pointer; }
   .card .thumb:hover { outline: 2px solid var(--accent); }
@@ -91,7 +95,9 @@
   .hist .text { color: #d9d9e0; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; }
   .hist .thumbs { display: flex; gap: 6px; }
   .hist .thumbs img { width: 70px; height: 44px; object-fit: cover; object-position: left top; border-radius: 5px; background: #000; }
-  .hist .row { display: flex; gap: 6px; justify-content: flex-end; }
+  .hist .row { display: flex; gap: 6px; }
+  .hist .row .btn { flex: 1 1 0; min-width: 0; padding: 0 8px; white-space: nowrap; }
+  .hist .row .btn[data-hact="copy"] { flex-grow: 1.3; }
 
   footer { flex: 0 0 auto; padding: 10px; border-top: 1px solid var(--card-border); display: flex; gap: 8px; }
   footer .btn { flex: 1; }
@@ -157,6 +163,10 @@
 
     <section class="view" id="view-history" hidden>
       <div class="scroll" id="historyList"></div>
+      <footer id="histFooter" hidden>
+        <span class="hint" id="histInfo" style="flex:1 1 auto;align-self:center"></span>
+        <button class="btn ghost danger" id="histClear" title="Удалить все сохранённые серии" style="flex:0 0 auto">Очистить историю</button>
+      </footer>
     </section>
 
     <section class="view" id="view-settings" hidden>
@@ -173,6 +183,7 @@
           <h3>Горячие клавиши</h3>
           <div class="hk"><span>Новый снимок</span><button data-hk="capture"></button></div>
           <div class="hk"><span>Показать / скрыть панель</span><button data-hk="panel"></button></div>
+          <div class="hk"><span>Скопировать всё</span><button data-hk="copy"></button></div>
           <div class="hk"><span>Голос в редакторе</span><button data-hk="voice"></button></div>
           <div class="hint" id="hkHint">Нажми на кнопку и затем нужное сочетание. Esc — отмена.</div>
           <div class="links"><a id="hkReset">вернуть стандартные</a></div>

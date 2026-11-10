@@ -26,23 +26,51 @@ const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAn
 
 // ---------------- выделение ----------------
 const bg = $('#bgCanvas');
-const sel = { canvas: $('#selCanvas'), ctx: null, start: null, cur: null, k: 1 };
+// rect — текущая рамка (CSS-пиксели окна); drag — что тянем: 'new' (новая рамка), 'move', край или угол ('n', 'se'…)
+const sel = { canvas: $('#selCanvas'), ctx: null, rect: null, drag: null, k: 1 };
 sel.ctx = sel.canvas.getContext('2d');
 
-// Сырые пиксели BGRA (Windows) → canvas.
-function rawToCanvas(raw, w, h) {
+// «Подгонка рамки»: после выделения рамка остаётся, её можно тянуть за края, Enter — в редактор.
+// Выключено — как раньше: отпустил мышь и сразу редактор. Выбор запоминается.
+let adjustOn = localStorage.getItem('adjustSel') !== '0';
+function renderAdjToggle() {
+  const b = $('#adjToggle');
+  b.classList.toggle('on', adjustOn);
+  b.title = adjustOn
+    ? 'Подгонка рамки включена: после выделения можно потянуть за края, Enter — готово. Нажми, чтобы выключить'
+    : 'Подгонка рамки выключена: отпустил мышь — сразу редактор. Нажми, чтобы включить';
+}
+$('#adjToggle').addEventListener('click', () => {
+  adjustOn = !adjustOn;
+  localStorage.setItem('adjustSel', adjustOn ? '1' : '0');
+  renderAdjToggle();
+});
+renderAdjToggle();
+
+// Сырые пиксели → canvas. От помощника приходят готовые RGBA, от запасного пути Electron — BGRA.
+function rawToCanvas(raw, w, h, rgba) {
   const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-  const src = new Uint32Array(bytes.buffer, bytes.byteOffset, w * h);
-  const img = new ImageData(w, h);
-  const dst = new Uint32Array(img.data.buffer);
-  for (let i = 0; i < src.length; i++) {
-    const v = src[i];
-    dst[i] = 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >>> 16) & 0xff);
+  let img;
+  if (rgba) {
+    img = new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, w * h * 4), w, h);
+  } else {
+    const src = new Uint32Array(bytes.buffer, bytes.byteOffset, w * h);
+    img = new ImageData(w, h);
+    const dst = new Uint32Array(img.data.buffer);
+    for (let i = 0; i < src.length; i++) {
+      const v = src[i];
+      dst[i] = 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >>> 16) & 0xff);
+    }
   }
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   c.getContext('2d', { willReadFrequently: true }).putImageData(img, 0, 0);
   return c;
+}
+
+// Снимок от помощника окно читает из файла само: так быстрее, чем пересылать 15 МБ из main.
+async function loadRaw(url) {
+  return new Uint8Array(await (await fetch(url)).arrayBuffer());
 }
 
 function setupSelect() {
@@ -60,7 +88,7 @@ function drawSelect() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = 'rgba(0,0,0,0.45)';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  const r = selRect();
+  const r = sel.rect;
   if (r) {
     const k = sel.k;
     const sx = r.x * k; const sy = r.y * k; const sw = r.w * k; const sh = r.h * k;
@@ -68,51 +96,136 @@ function drawSelect() {
     ctx.strokeStyle = '#ff5a28';
     ctx.lineWidth = 2 * k;
     ctx.strokeRect(sx + 1, sy + 1, sw - 2, sh - 2);
+    // ручки на углах и серединах сторон — когда рамку можно подогнать
+    if (adjustOn && (!sel.drag || sel.drag.kind !== 'new')) {
+      const s = 8 * k;
+      ctx.fillStyle = '#fff';
+      ctx.lineWidth = 1.5 * k;
+      for (const [hx, hy] of [[0, 0], [0.5, 0], [1, 0], [1, 0.5], [1, 1], [0.5, 1], [0, 1], [0, 0.5]]) {
+        const cx = sx + sw * hx; const cy = sy + sh * hy;
+        ctx.fillRect(cx - s / 2, cy - s / 2, s, s);
+        ctx.strokeRect(cx - s / 2, cy - s / 2, s, s);
+      }
+    }
   }
 }
 
-function selRect() {
-  if (!sel.start || !sel.cur) return null;
-  const x = Math.min(sel.start.x, sel.cur.x); const y = Math.min(sel.start.y, sel.cur.y);
-  const w = Math.abs(sel.cur.x - sel.start.x); const h = Math.abs(sel.cur.y - sel.start.y);
-  return { x, y, w, h };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function normRect(x1, y1, x2, y2) {
+  return { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
 }
+
+// Что под курсором у готовой рамки: угол, край, середина (двигать) или ничего.
+const HANDLE_CURSORS = { nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize', n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', move: 'move' };
+function hitHandle(x, y) {
+  const r = sel.rect;
+  if (!r) return null;
+  const t = 8;
+  const L = Math.abs(x - r.x) <= t; const R = Math.abs(x - (r.x + r.w)) <= t;
+  const T = Math.abs(y - r.y) <= t; const B = Math.abs(y - (r.y + r.h)) <= t;
+  const inX = x >= r.x - t && x <= r.x + r.w + t; const inY = y >= r.y - t && y <= r.y + r.h + t;
+  if (T && L) return 'nw'; if (T && R) return 'ne'; if (B && L) return 'sw'; if (B && R) return 'se';
+  if (T && inX) return 'n'; if (B && inX) return 's'; if (L && inY) return 'w'; if (R && inY) return 'e';
+  if (x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h) return 'move';
+  return null;
+}
+
+function dragRect(d, p) {
+  const W = window.innerWidth; const H = window.innerHeight;
+  if (d.kind === 'new') return normRect(d.from.x, d.from.y, clamp(p.x, 0, W), clamp(p.y, 0, H));
+  const o = d.orig; const dx = p.x - d.from.x; const dy = p.y - d.from.y;
+  if (d.kind === 'move') return { x: clamp(o.x + dx, 0, W - o.w), y: clamp(o.y + dy, 0, H - o.h), w: o.w, h: o.h };
+  let x1 = o.x; let y1 = o.y; let x2 = o.x + o.w; let y2 = o.y + o.h;
+  if (d.kind.includes('w')) x1 = clamp(x1 + dx, 0, W);
+  if (d.kind.includes('e')) x2 = clamp(x2 + dx, 0, W);
+  if (d.kind.includes('n')) y1 = clamp(y1 + dy, 0, H);
+  if (d.kind.includes('s')) y2 = clamp(y2 + dy, 0, H);
+  return normRect(x1, y1, x2, y2);
+}
+
+const sizeText = (r) => `${Math.round(r.w * state.scaleFactor)} × ${Math.round(r.h * state.scaleFactor)}`;
+
+function showSize(r) {
+  const size = $('#selSize');
+  size.style.display = 'block';
+  size.textContent = sizeText(r);
+  size.style.left = `${Math.min(r.x + r.w + 8, window.innerWidth - 90)}px`;
+  size.style.top = `${Math.min(r.y + r.h + 8, window.innerHeight - 28)}px`;
+}
+
+// Панель «Готово» под рамкой справа (или над ней, если снизу нет места).
+function showSelBar() {
+  const r = sel.rect; const bar = $('#selBar');
+  $('#selBarSize').textContent = sizeText(r);
+  bar.hidden = false;
+  const bw = bar.offsetWidth; const bh = bar.offsetHeight;
+  let top = r.y + r.h + 10;
+  if (top + bh > window.innerHeight - 8) top = r.y - bh - 10;
+  if (top < 8) top = r.y + r.h - bh - 10; // рамка во весь экран — панель внутри неё
+  bar.style.left = `${clamp(r.x + r.w - bw, 8, window.innerWidth - bw - 8)}px`;
+  bar.style.top = `${top}px`;
+}
+
+function confirmSel() {
+  const r = sel.rect;
+  if (!r || r.w < 5 || r.h < 5) return;
+  sel.rect = null; sel.drag = null;
+  $('#selBar').hidden = true;
+  sel.canvas.style.cursor = '';
+  cropAndEdit(r);
+}
+$('#selOk').addEventListener('click', confirmSel);
 
 sel.canvas.addEventListener('mousedown', (e) => {
   if (e.button === 2) { cancel(); return; }
   if (e.button !== 0) return;
-  sel.start = { x: e.clientX, y: e.clientY };
-  sel.cur = { ...sel.start };
+  const p = { x: e.clientX, y: e.clientY };
+  const h = adjustOn && sel.rect ? hitHandle(p.x, p.y) : null;
+  if (h) sel.drag = { kind: h, from: p, orig: { ...sel.rect } };
+  else { sel.drag = { kind: 'new', from: p }; sel.rect = { x: p.x, y: p.y, w: 0, h: 0 }; }
   $('#selHint').style.display = 'none';
+  $('#selBar').hidden = true;
   drawSelect();
+});
+sel.canvas.addEventListener('dblclick', (e) => {
+  if (adjustOn && hitHandle(e.clientX, e.clientY) === 'move') confirmSel();
 });
 sel.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 window.addEventListener('mousemove', (e) => {
-  if (state.mode !== 'select' || !sel.start) return;
-  sel.cur = { x: e.clientX, y: e.clientY };
+  if (state.mode !== 'select') return;
+  const p = { x: e.clientX, y: e.clientY };
+  if (!sel.drag) {
+    sel.canvas.style.cursor = adjustOn && sel.rect ? (HANDLE_CURSORS[hitHandle(p.x, p.y)] || '') : '';
+    return;
+  }
+  sel.rect = dragRect(sel.drag, p);
   drawSelect();
-  const r = selRect();
-  const size = $('#selSize');
-  size.style.display = 'block';
-  size.textContent = `${Math.round(r.w * state.scaleFactor)} × ${Math.round(r.h * state.scaleFactor)}`;
-  size.style.left = `${Math.min(r.x + r.w + 8, window.innerWidth - 90)}px`;
-  size.style.top = `${Math.min(r.y + r.h + 8, window.innerHeight - 28)}px`;
+  showSize(sel.rect);
 });
 
 window.addEventListener('mouseup', (e) => {
-  if (state.mode !== 'select' || !sel.start) return;
-  sel.cur = { x: e.clientX, y: e.clientY };
-  const r = selRect();
-  sel.start = null; sel.cur = null;
+  if (state.mode !== 'select' || !sel.drag) return;
+  const d = sel.drag;
+  sel.rect = dragRect(d, { x: e.clientX, y: e.clientY });
+  sel.drag = null;
   $('#selSize').style.display = 'none';
-  if (!r || r.w < 5 || r.h < 5) { $('#selHint').style.display = ''; drawSelect(); return; }
-  cropAndEdit(r);
+  const r = sel.rect;
+  if (r.w < 5 || r.h < 5) {
+    // случайный клик — начать заново; слишком сжатая рамка — вернуть как было
+    if (d.kind === 'new') { sel.rect = null; $('#selHint').style.display = ''; } else sel.rect = d.orig;
+    drawSelect();
+    if (sel.rect) showSelBar();
+    return;
+  }
+  if (!adjustOn) { sel.rect = null; cropAndEdit(r); return; }
+  drawSelect();
+  showSelBar();
 });
 
 function cropAndEdit(r) {
   // r в CSS-пикселях окна; изображение экрана — в физических.
-  const k = state.screen.width / window.innerWidth;
+  const k = (state.screen.naturalWidth || state.screen.width) / window.innerWidth;
   const sx = Math.round(r.x * k); const sy = Math.round(r.y * k);
   const sw = Math.max(1, Math.round(r.w * k)); const sh = Math.max(1, Math.round(r.h * k));
   const c = ShotDraw.makeCanvas(sw, sh);
@@ -394,6 +507,10 @@ function handleKey(e) {
     cancel();
     return;
   }
+  if (state.mode === 'select') {
+    if (e.key === 'Enter' && sel.rect && !sel.drag) { e.preventDefault(); confirmSel(); }
+    return;
+  }
   if (state.mode !== 'edit') return;
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); done(); return; } // Ctrl+Enter — сохранить откуда угодно
   if (inNote) {
@@ -420,7 +537,9 @@ function reset() {
   state.mode = 'idle';
   state.screen = null; state.img = null; state.editId = null; state.index = null;
   state.annotations = []; state.drawing = null; state.saving = false; state.hits = []; state.noteFor = null;
-  sel.start = null; sel.cur = null;
+  sel.rect = null; sel.drag = null;
+  $('#selBar').hidden = true;
+  sel.canvas.style.cursor = '';
   comment.value = '';
   noteInput.value = '';
   noteBox.hidden = true;
@@ -437,6 +556,7 @@ function reset() {
 api.on('capture:reset', reset);
 
 api.on('capture:init', async (payload) => {
+  const t0 = performance.now(); const tIpc = payload.sentAt ? Date.now() - payload.sentAt : -1;
   reset();
   state.index = payload.index ?? null;
   if (payload.voiceKey) state.voiceKey = payload.voiceKey;
@@ -449,13 +569,18 @@ api.on('capture:init', async (payload) => {
     enterEdit();
   } else {
     state.scaleFactor = payload.scaleFactor || 1;
-    state.screen = rawToCanvas(payload.raw, payload.width, payload.height);
+    const raw = payload.rawUrl ? await loadRaw(payload.rawUrl) : payload.raw;
+    var tRead = performance.now() - t0;
+    state.screen = rawToCanvas(raw, payload.width, payload.height, Boolean(payload.rawUrl));
+    var tConv = performance.now() - t0;
     state.mode = 'select';
     $('#select').classList.add('active');
     setupSelect();
   }
+  const tSetup = performance.now() - t0;
   await nextFrame();
   api.send('capture:ready');
+  api.send('app:log', `init ipc=${tIpc}ms read=${Math.round(tRead || 0)}ms conv=${Math.round(tConv || 0)}ms setup=${Math.round(tSetup)}ms frame=${Math.round(performance.now() - t0 - tSetup)}ms`);
   window.focus();
   if (state.mode === 'edit') comment.focus();
 });

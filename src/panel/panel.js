@@ -57,16 +57,17 @@ function render() {
   const list = $('#list');
   if (n === 0) {
     const key = Keys.label(cfg.hotkeys.capture || 'Control+Shift+S');
-    list.innerHTML = `<div class="empty-list"><strong>Снимков пока нет</strong>Нажми <kbd>${esc(key)}</kbd>, выдели область,<br>обведи место рамкой и напиши заметку к ней.<br>Потом нажми иконку «скопировать».</div>`;
+    const copyKey = Keys.label(cfg.hotkeys.copy || 'Control+Alt+S');
+    list.innerHTML = `<div class="empty-list"><strong>Снимков пока нет</strong>Нажми <kbd>${esc(key)}</kbd>, выдели область,<br>обведи место рамкой и напиши заметку к ней.<br>Потом <kbd>${esc(copyKey)}</kbd> или иконка «скопировать».</div>`;
     return;
   }
   list.innerHTML = items.map((it, i) => {
     const notes = ShotDraw.notesOf(it.annotations);
     return `
     <div class="card" data-id="${it.id}">
-      <div class="num">${i + 1}</div>
+      <div class="num" title="Перетащи, чтобы поменять порядок">${i + 1}</div>
       <div class="body">
-        <img class="thumb" src="${it.thumb}" title="Открыть и изменить разметку" data-act="edit">
+        <img class="thumb" src="${it.thumb}" draggable="false" title="Открыть и изменить разметку. Перетащи, чтобы поменять порядок" data-act="edit">
         <div class="field">
           <textarea rows="1" placeholder="Общий комментарий к снимку…" data-act="comment">${esc(it.comment)}</textarea>
           <button data-act="mic"></button>
@@ -116,6 +117,63 @@ $('#list').addEventListener('click', async (e) => {
     case 'down': await api.invoke('queue:move', { id, dir: 1 }); break;
     default: break;
   }
+});
+
+// ---------- порядок перетаскиванием ----------
+// Карточка становится перетаскиваемой, только когда её взяли за номер или миниатюру:
+// иначе мешала бы выделять текст в комментарии.
+let dragId = null;
+const list = $('#list');
+list.addEventListener('pointerdown', (e) => {
+  const grip = e.target.closest('.num, .thumb');
+  if (grip && items.length > 1) grip.closest('.card').draggable = true;
+});
+list.addEventListener('pointerup', (e) => { const c = e.target.closest('.card'); if (c && !dragId) c.draggable = false; });
+list.addEventListener('dragstart', (e) => {
+  const card = e.target.closest('.card');
+  if (!card || !card.draggable) return;
+  dragId = card.dataset.id;
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', dragId);
+  card.classList.add('dragging');
+});
+function clearDropMarks() { list.querySelectorAll('.drop-before, .drop-after').forEach((c) => c.classList.remove('drop-before', 'drop-after')); }
+// куда встанет снимок: до или после карточки под курсором
+function dropTarget(e) {
+  let card = e.target.closest('.card');
+  if (!card) { // ниже последней карточки — в самый конец
+    const cards = list.querySelectorAll('.card'); const last = cards[cards.length - 1];
+    if (last && e.clientY > last.getBoundingClientRect().bottom) card = last;
+  }
+  if (!card || card.dataset.id === dragId) return null;
+  const r = card.getBoundingClientRect();
+  return { card, after: e.clientY > r.top + r.height / 2 };
+}
+list.addEventListener('dragover', (e) => {
+  if (!dragId) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const t = dropTarget(e);
+  clearDropMarks();
+  if (t) t.card.classList.add(t.after ? 'drop-after' : 'drop-before');
+});
+list.addEventListener('drop', async (e) => {
+  if (!dragId) return;
+  e.preventDefault();
+  const t = dropTarget(e);
+  if (!t) return;
+  const moved = items.find((x) => x.id === dragId);
+  const rest = items.filter((x) => x.id !== dragId);
+  const at = rest.findIndex((x) => x.id === t.card.dataset.id) + (t.after ? 1 : 0);
+  rest.splice(at, 0, moved);
+  items = rest;
+  render(); // сразу, не дожидаясь main
+  await api.invoke('queue:reorder', items.map((x) => x.id));
+});
+list.addEventListener('dragend', () => {
+  dragId = null;
+  clearDropMarks();
+  list.querySelectorAll('.card').forEach((c) => { c.draggable = false; c.classList.remove('dragging'); });
 });
 
 function setExpanded(on) {
@@ -214,13 +272,24 @@ async function copyAll() {
     render();
   }
 }
+function copyTitle() { return `Скопировать всё для чата (${Keys.label(cfg.hotkeys.copy || 'Control+Alt+S')})`; }
 function resetCopyIcon() {
   const btn = $('#copy');
   btn.classList.remove('done');
   btn.innerHTML = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><span class="spin"></span>';
-  btn.title = 'Скопировать всё для чата';
+  btn.title = copyTitle();
 }
 $('#copy').addEventListener('click', copyAll);
+// «Скопировать всё» горячей клавишей (команда приходит из main)
+api.on('panel:copy-all', () => {
+  if ($('#copy').classList.contains('busy')) return;
+  if (!items.length) {
+    const count = $('#count'); count.classList.remove('bump'); void count.offsetWidth; count.classList.add('bump');
+    if (expanded) toast('Копировать нечего: снимков в очереди нет.');
+    return;
+  }
+  copyAll();
+});
 
 $('#copyText').addEventListener('click', async () => {
   if (!items.length) return;
@@ -239,9 +308,11 @@ function fmtDate(ms) {
 
 async function renderHistory() {
   const box = $('#historyList');
-  const list = await api.invoke('history:list');
+  const [list, bytes] = await Promise.all([api.invoke('history:list'), api.invoke('history:size')]);
+  $('#histFooter').hidden = !list.length;
+  $('#histInfo').textContent = list.length ? `${list.length} ${pluralSeries(list.length)} · ${fmtSize(bytes)}` : '';
   if (!list.length) {
-    box.innerHTML = '<div class="empty-list"><strong>История пуста</strong>Каждая скопированная серия снимков<br>сохраняется здесь (последние 30).</div>';
+    box.innerHTML = '<div class="empty-list" style="max-width:260px"><strong>История пуста</strong>Каждая скопированная серия снимков сохраняется здесь (последние&nbsp;30).</div>';
     return;
   }
   box.innerHTML = list.map((h) => `
@@ -252,7 +323,7 @@ async function renderHistory() {
       <div class="row">
         <button class="btn ghost small danger" data-hact="delete">Удалить</button>
         <button class="btn ghost small" data-hact="restore" title="Вернуть снимки в очередь, чтобы дополнить или изменить">В очередь</button>
-        <button class="btn ghost small" data-hact="copy">Скопировать</button>
+        <button class="btn ghost small" data-hact="copy">Копировать</button>
       </div>
     </div>`).join('');
 }
@@ -276,6 +347,31 @@ $('#historyList').addEventListener('click', async (e) => {
 });
 api.on('history:changed', () => { if (view === 'history') renderHistory(); });
 
+function pluralSeries(n) {
+  const a = n % 10; const b = n % 100;
+  if (a === 1 && b !== 11) return 'серия';
+  if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return 'серии';
+  return 'серий';
+}
+function fmtSize(bytes) {
+  const mb = bytes / (1024 * 1024);
+  return mb >= 10 ? `${Math.round(mb)} МБ` : `${mb.toFixed(1).replace('.', ',')} МБ`;
+}
+
+// Очистить всю историю: второе нажатие в течение 2,5 с подтверждает (как «Очистить» у снимков).
+$('#histClear').addEventListener('click', async () => {
+  const btn = $('#histClear');
+  if (btn.dataset.confirm) {
+    delete btn.dataset.confirm; btn.textContent = 'Очистить историю';
+    await api.invoke('history:clear');
+    renderHistory();
+    toast('История очищена.', 'ok');
+    return;
+  }
+  btn.dataset.confirm = '1'; btn.textContent = 'Точно удалить всё?';
+  setTimeout(() => { delete btn.dataset.confirm; btn.textContent = 'Очистить историю'; }, 2500);
+});
+
 // ---------- настройки: горячие клавиши ----------
 const HK_ERR = { busy: 'Это сочетание занято другой программой.', duplicate: 'Это сочетание уже используется в программе.', unknown: 'Неизвестная клавиша.' };
 let recording = null;
@@ -291,6 +387,7 @@ function paintHotkeys() {
   $('#captureKeyHint').textContent = Keys.label(cfg.hotkeys.capture || '');
   $('#new').title = `Новый снимок (${Keys.label(cfg.hotkeys.capture || '')})`;
   $('#hide').title = `Скрыть панель (${Keys.label(cfg.hotkeys.panel || '')})`;
+  if (!$('#copy').classList.contains('done')) $('#copy').title = copyTitle();
 }
 
 function hkHint(text, kind = '') {

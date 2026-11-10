@@ -1,6 +1,6 @@
 # Постоянный помощник приложения (запускается один раз при старте, живёт, пока жив Electron).
 # Команды в stdin, по одной в строке:
-#   shot <id> <x> <y> <w> <h> <flush> <path> — снимок области (физ. пиксели) в сырой BGRA; flush — сколько кадров DwmFlush ждать
+#   shot <id> <x> <y> <w> <h> <flush> <path> — снимок области (физ. пиксели) в сырой RGBA (альфа 255); flush — сколько кадров DwmFlush ждать
 #   clip <id> <manifest>              — положить в буфер файлы + текст (манифест: N, N путей, дальше текст)
 #   arm / disarm                      — включить / выключить перехват Ctrl+V (строка CTRLV)
 #   paste                             — нажать Ctrl+V
@@ -122,12 +122,20 @@ public class Helper {
       SelectObject(mem, old);
       if (!ok) throw new Exception("BitBlt failed");
       int len = w * h * 4;
-      // пишем прямо из памяти DIB, без лишнего массива на 15 МБ
+      // пишем прямо из памяти DIB кусками по 1 МБ, сразу переставляя BGRA → RGBA с непрозрачной альфой:
+      // окно выделения кладёт эти байты в canvas как есть, без своего цикла по 3,7 млн пикселей
       using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20)) {
+        int[] px = new int[1 << 18];
         byte[] chunk = new byte[1 << 20];
         for (int off = 0; off < len; off += chunk.Length) {
           int c = Math.Min(chunk.Length, len - off);
-          Marshal.Copy(new IntPtr(bits.ToInt64() + off), chunk, 0, c);
+          int n = c >> 2;
+          Marshal.Copy(new IntPtr(bits.ToInt64() + off), px, 0, n);
+          for (int i = 0; i < n; i++) {
+            int v = px[i];
+            px[i] = unchecked((int)0xFF000000) | ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF);
+          }
+          Buffer.BlockCopy(px, 0, chunk, 0, c);
           fs.Write(chunk, 0, c);
         }
       }

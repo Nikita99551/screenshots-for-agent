@@ -21,9 +21,25 @@
   #select { position: fixed; inset: 0; display: none; cursor: crosshair; }
   #select.active { display: block; }
   #bgCanvas, #selCanvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-  #selHint { position: absolute; top: 24px; left: 50%; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--panel-border); padding: 10px 16px; border-radius: 999px; color: var(--text); font-size: 13px; pointer-events: none; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
-  #selHint kbd, .hint kbd { font-family: inherit; background: rgba(255,255,255,.1); padding: 1px 7px; border-radius: 6px; margin: 0 2px; }
+  #selHint { position: absolute; top: 24px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; white-space: nowrap; background: var(--panel); border: 1px solid var(--panel-border); padding: 6px 6px 6px 16px; border-radius: 999px; color: var(--text); font-size: 13px; pointer-events: none; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+  #selHint kbd, .hint kbd, #selBar kbd { font-family: inherit; background: rgba(255,255,255,.1); padding: 1px 7px; border-radius: 6px; margin: 0 2px; }
   #selSize { position: absolute; background: var(--panel); color: var(--text); padding: 4px 8px; border-radius: 6px; font-size: 12px; pointer-events: none; display: none; font-variant-numeric: tabular-nums; }
+  /* переключатель «Подгонка рамки»: после выделения рамку можно тянуть за края */
+  #adjToggle { pointer-events: auto; display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px 0 10px; border: 0; border-radius: 999px; background: rgba(255,255,255,.07); color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
+  #adjToggle:hover { background: rgba(255,255,255,.12); }
+  #adjToggle svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #adjToggle .sw { width: 26px; height: 14px; border-radius: 7px; background: rgba(255,255,255,.2); position: relative; transition: background .15s; }
+  #adjToggle .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: #fff; transition: left .15s; }
+  #adjToggle.on { color: #ffd2c2; background: rgba(255, 90, 40, 0.18); }
+  #adjToggle.on .sw { background: var(--accent); }
+  #adjToggle.on .sw::after { left: 14px; }
+  /* панель под готовой рамкой: размер + «Готово» */
+  #selBar { position: absolute; display: flex; align-items: center; gap: 10px; padding: 5px 5px 5px 12px; background: var(--panel); border: 1px solid var(--panel-border); border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.45); font-size: 12px; color: var(--muted); white-space: nowrap; cursor: default; font-variant-numeric: tabular-nums; }
+  #selBar[hidden] { display: none; }
+  #selBar b { color: var(--text); font-weight: 600; }
+  #selOk { height: 30px; padding: 0 8px 0 12px; border: 0; border-radius: 7px; background: var(--accent); color: #fff; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+  #selOk:hover { background: #b5360c; }
+  #selOk kbd { background: rgba(255,255,255,.18); color: #fff; }
 
   /* ---- режим редактора ---- */
   #edit { position: fixed; inset: 0; display: none; flex-direction: column; background: rgba(12, 12, 15, 0.97); }
@@ -74,8 +90,17 @@
   <div id="select">
     <canvas id="bgCanvas"></canvas>
     <canvas id="selCanvas"></canvas>
-    <div id="selHint">Выдели область мышью &nbsp;·&nbsp; <kbd>Esc</kbd> отмена</div>
+    <div id="selHint">
+      <span>Выдели область мышью &nbsp;·&nbsp; <kbd>Esc</kbd> отмена</span>
+      <button id="adjToggle" type="button">
+        <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>Подгонка рамки<span class="sw"></span>
+      </button>
+    </div>
     <div id="selSize"></div>
+    <div id="selBar" hidden>
+      <span>тяни за края и углы &nbsp;·&nbsp; <b id="selBarSize"></b></span>
+      <button id="selOk" type="button">Готово <kbd>Enter</kbd></button>
+    </div>
   </div>
 
   <div id="edit">
