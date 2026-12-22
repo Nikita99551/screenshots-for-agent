@@ -1,15 +1,16 @@
 // Главный процесс: трей, горячие клавиши, захват экрана, очередь снимков, буфер обмена, голосовой ввод.
 const {
   app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, session,
-  desktopCapturer, nativeImage, Notification, shell, clipboard,
+  desktopCapturer, nativeImage, Notification, shell, clipboard, net,
 } = require('electron');
 const path = require('path');
+const os = require('os');
 const fs = require('fs');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 
 // Горячие клавиши по умолчанию; свои хранятся в settings.json (настраиваются в панели).
-const DEFAULT_HOTKEYS = { capture: 'CommandOrControl+Shift+S', panel: 'CommandOrControl+Shift+D', copy: 'Control+Alt+S', voice: 'Control+Space' };
+const DEFAULT_HOTKEYS = { capture: 'CommandOrControl+Shift+S', panel: 'CommandOrControl+Shift+D', copy: 'Control+Alt+S', repeat: 'Control+Alt+Shift+S', voice: 'Control+Space' };
 const HISTORY_LIMIT = 30;
 // Словарь замен после распознавания речи: «что = на что», звёздочка — любое окончание слова.
 const DEFAULT_DICTIONARY = [
@@ -315,12 +316,65 @@ function createCaptureWin() {
   captureWin.on('close', (e) => {
     if (!quitting) { e.preventDefault(); closeCapture(); }
   });
-  captureWin.on('closed', () => { captureWin = null; captureOpen = false; });
+  captureWin.on('closed', () => { captureWin = null; captureOpen = false; setPaused(false); });
+  // Alt+Tab (или любое другое окно забрало фокус): снимок сворачивается, чтобы не закрывать экран.
+  // Короткая задержка отсеивает мигание фокуса; решение — за окном: есть что сохранять → свернуть, нет → отмена.
+  captureWin.on('blur', () => {
+    if (SELFTEST || settings.hideOnBlur === false) return;
+    clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => {
+      if (captureOpen && !capturePaused && captureRevealed && captureWin && !captureWin.isDestroyed() && !captureWin.isFocused()) {
+        captureWin.webContents.send('capture:ask-pause');
+      }
+    }, 150);
+  });
+}
+
+// ---------- свернуть снимок и вернуться ----------
+// Свёрнутый снимок — то же окно, только спрятанное: выделение, разметка и текст остаются как были.
+let capturePaused = false;
+let captureRevealed = false;   // окно показано пользователю (а не готовится прозрачным)
+let blurTimer = null;
+let panelShownForPause = false; // панель показали сами как напоминание — потом спрячем обратно
+
+function setPaused(on) {
+  if (capturePaused === on) return;
+  capturePaused = on;
+  if (panelWin && !panelWin.isDestroyed()) {
+    if (on && !panelWin.isVisible() && !SELFTEST) { panelShownForPause = true; showPanel(false); }
+    if (!on && panelShownForPause) { panelShownForPause = false; panelWin.hide(); }
+    panelWin.webContents.send('capture:paused', on);
+  }
+  if (tray) rebuildTrayMenu();
+}
+
+function pauseCapture() {
+  if (!captureOpen || capturePaused || !captureWin || captureWin.isDestroyed()) return;
+  clearTimeout(captureShowTimer);
+  clearTimeout(blurTimer);
+  captureRevealed = false;
+  captureWin.setOpacity(0);
+  captureWin.hide();
+  setPaused(true);
+  log('capture paused');
+}
+
+function resumeCapture() {
+  if (!capturePaused || !captureWin || captureWin.isDestroyed()) return;
+  captureT0 = now();
+  captureWin.setOpacity(0);
+  if (SELFTEST) captureWin.showInactive(); else captureWin.show();
+  setPaused(false);
+  captureWin.webContents.send('capture:resumed');
+  captureShowTimer = setTimeout(revealCapture, 800); // страховка, если окно не ответило
 }
 
 function closeCapture() {
   clearTimeout(captureShowTimer);
+  clearTimeout(blurTimer);
   captureOpen = false;
+  captureRevealed = false;
+  setPaused(false);
   if (!captureWin || captureWin.isDestroyed()) return;
   captureWin.setOpacity(0);
   captureWin.hide();
@@ -329,7 +383,8 @@ function closeCapture() {
 
 function revealCapture() {
   clearTimeout(captureShowTimer);
-  if (!captureWin || captureWin.isDestroyed() || !captureOpen) return;
+  if (!captureWin || captureWin.isDestroyed() || !captureOpen || capturePaused) return;
+  captureRevealed = true;
   if (SELFTEST) return; // в самопроверке окно остаётся прозрачным и не забирает фокус
   captureWin.setOpacity(1);
   captureWin.focus();
@@ -338,21 +393,32 @@ function revealCapture() {
 
 // Запуск захвата: editItem — редактировать существующий снимок, иначе новый.
 let captureT0 = 0;
-async function startCapture(editItem) {
+// opts.repeat — «Повторить прошлую область»: тот же экран, та же область, сразу редактор.
+let captureDisplayId = null;
+async function startCapture(editItem, opts = {}) {
   captureT0 = now();
-  if (captureOpen) { if (captureWin) captureWin.focus(); return; }
+  if (captureOpen) {
+    // снимок уже открыт: та же клавиша сворачивает его и возвращает обратно
+    if (capturePaused) resumeCapture();
+    else if (captureWin && captureRevealed) captureWin.webContents.send('capture:ask-pause');
+    return;
+  }
   if (!captureWin || captureWin.isDestroyed()) createCaptureWin();
   captureOpen = true;
-  const cursor = screen.getCursorScreenPoint();
-  const display = screen.getDisplayNearestPoint(cursor);
+  const last = settings.lastRegion;
+  const lastDisplay = last && screen.getAllDisplays().find((d) => d.id === last.displayId);
+  const display = opts.repeat && lastDisplay ? lastDisplay : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  captureDisplayId = display.id;
 
   let payload;
   try {
     if (editItem) {
-      payload = { mode: 'edit', item: editItem, image: readShotDataUrl(editItem.id), index: queue.indexOf(editItem) + 1 };
+      payload = { mode: 'edit', item: editItem, image: readShotDataUrl(editItem.id), index: queue.indexOf(editItem) + 1, scaleFactor: display.scaleFactor || 1 };
     } else {
       const g = await grabDisplay(display);
       payload = { mode: 'select', width: g.width, height: g.height, scaleFactor: display.scaleFactor || 1, index: queue.length + 1 };
+      payload.lastRegion = last && last.displayId === display.id ? last : null;
+      payload.autoRegion = Boolean(opts.repeat);
       // адрес с меткой времени: иначе окно возьмёт из кэша прошлый снимок
       if (g.file) payload.rawUrl = `${pathToFileURL(g.file).href}?${Date.now()}`; else payload.raw = g.raw;
     }
@@ -368,6 +434,7 @@ async function startCapture(editItem) {
   captureWin.setBounds(display.bounds);
   if (SELFTEST) captureWin.showInactive(); else captureWin.show();
   payload.voiceKey = hotkeys().voice;
+  payload.captureKey = hotkeys().capture;
   payload.sentAt = Date.now();
   captureWin.webContents.send('capture:init', payload);
   captureShowTimer = setTimeout(revealCapture, 1200); // страховка, если окно не ответило
@@ -528,6 +595,12 @@ ipcMain.handle('shot:data', (_e, id) => readShotDataUrl(id));
 ipcMain.handle('shot:bytes', (_e, id) => fs.promises.readFile(shotPath(id)));
 
 ipcMain.on('capture:new', () => startCapture());
+// область, которую выделили на экране: для «Повторить прошлую область» и Пробела на экране выделения
+ipcMain.on('capture:region', (_e, r) => {
+  if (!r || !(r.w > 0) || !(r.h > 0)) return;
+  settings.lastRegion = { x: r.x, y: r.y, w: r.w, h: r.h, vw: r.vw, vh: r.vh, displayId: captureDisplayId };
+  saveSettings();
+});
 ipcMain.on('capture:cancel', () => closeCapture());
 ipcMain.on('capture:ready', () => {
   revealCapture();
@@ -536,6 +609,7 @@ ipcMain.on('capture:ready', () => {
 
 // Окно прячется сразу по Enter, а PNG кодируется и сохраняется уже в фоне.
 ipcMain.on('capture:hide', () => closeCapture());
+ipcMain.on('capture:pause', () => pauseCapture());
 
 ipcMain.handle('capture:save', async (_e, data) => {
   // data: { id?, png? (ArrayBuffer нового снимка), width, height, annotations, comment }
@@ -568,6 +642,78 @@ ipcMain.handle('capture:save', async (_e, data) => {
 });
 
 ipcMain.on('app:log', (_e, msg) => log(`ui: ${String(msg).slice(0, 300)}`));
+
+// ---------- текст со снимка: встроенный OCR Windows (без интернета) ----------
+// Окно присылает уже подготовленный PNG (тёмная тема инвертирована, мелкое увеличено); текст кладём в буфер.
+function runOcr(file) {
+  return new Promise((resolve, reject) => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', path.join(SCRIPTS_DIR, 'ocr.ps1'), '-Path', file], { windowsHide: true });
+    const out = [];
+    const timer = setTimeout(() => { ps.kill(); reject(new Error('распознавание заняло слишком долго')); }, 20000);
+    ps.stdout.on('data', (d) => out.push(d));
+    ps.on('close', () => { clearTimeout(timer); resolve(Buffer.concat(out).toString('utf8')); });
+    ps.on('error', (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+ipcMain.handle('ocr:copy', async (_e, png) => {
+  const file = path.join(os.tmpdir(), `sfa-ocr-${Date.now()}.png`);
+  try {
+    await fs.promises.writeFile(file, Buffer.from(png));
+    const out = await runOcr(file);
+    const res = JSON.parse(out.slice(out.indexOf('{')));
+    if (!res.ok) return { ok: false, error: res.error || 'ошибка распознавания' };
+    const lines = (res.lines || []).map((l) => String(l).trim()).filter(Boolean);
+    const text = lines.join('\n');
+    if (text) { disarmSecondPaste(); clipboard.writeText(text); }
+    log(`ocr ${lines.length} lines ${res.ms}ms`);
+    return { ok: true, lines: lines.length, text };
+  } catch (e) {
+    log(`ocr: ${e.message}`);
+    return { ok: false, error: e.message };
+  } finally {
+    fs.promises.rm(file, { force: true }).catch(() => {});
+  }
+});
+
+// ---------- проверка обновлений (GitHub Releases) ----------
+const RELEASES_URL = 'https://github.com/Nikita99551/screenshots-for-agent/releases/latest';
+const RELEASES_API = 'https://api.github.com/repos/Nikita99551/screenshots-for-agent/releases/latest';
+let update = null; // { version, url }, если на GitHub вышла версия новее
+
+// a новее b? Версии вида 0.2.1 (буква v в начале не мешает)
+function isNewer(a, b) {
+  const pa = String(a).replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b).replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
+}
+function openRelease() { shell.openExternal(update ? update.url : RELEASES_URL); }
+
+async function checkUpdates() {
+  const current = app.getVersion();
+  try {
+    const r = await net.fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'screenshots-for-agent' } });
+    if (!r.ok) throw new Error(`GitHub ответил ${r.status}`);
+    const j = await r.json();
+    const latest = String(j.tag_name || '').replace(/^v/i, '');
+    update = latest && isNewer(latest, current) ? { version: latest, url: j.html_url || RELEASES_URL } : null;
+    if (update && settings.notifiedVersion !== latest && !SELFTEST) {
+      settings.notifiedVersion = latest; // напоминаем о каждой версии один раз
+      saveSettings();
+      notify(`Вышла новая версия ${latest}. Скачать — в меню значка в трее или в панели.`);
+    }
+    if (panelWin && !panelWin.isDestroyed()) panelWin.webContents.send('app:update', update);
+    rebuildTrayMenu();
+    return { ok: true, current, latest, update };
+  } catch (e) {
+    log(`update check: ${e.message}`);
+    return { ok: false, current, error: e.message };
+  }
+}
+ipcMain.handle('app:check-update', () => checkUpdates());
+ipcMain.handle('app:update-info', () => ({ current: app.getVersion(), update }));
+ipcMain.on('app:open-release', () => openRelease());
 
 // ---------- «Скопировать всё» горячей клавишей ----------
 // Серию собирает панель (там же подписи и PNG), поэтому команда уходит ей. Скрытую панель
@@ -726,7 +872,9 @@ ipcMain.handle('history:size', async () => {
 // ---------- настройки ----------
 ipcMain.handle('settings:get', () => ({
   hotkeys: hotkeys(), hotkeyStatus: { ...hotkeyStatus }, dictionary: dictionaryText(), defaultDictionary: DEFAULT_DICTIONARY,
+  hideOnBlur: settings.hideOnBlur !== false, capturePaused,
 }));
+ipcMain.handle('settings:set-hide-on-blur', (_e, on) => { settings.hideOnBlur = Boolean(on); saveSettings(); return settings.hideOnBlur; });
 ipcMain.handle('settings:set-hotkey', (_e, { name, acc }) => setHotkey(name, acc));
 ipcMain.handle('settings:reset-hotkeys', () => { delete settings.hotkeys; saveSettings(); return registerHotkeys(); });
 ipcMain.handle('settings:set-dictionary', (_e, text) => {
@@ -736,6 +884,15 @@ ipcMain.handle('settings:set-dictionary', (_e, text) => {
 });
 
 ipcMain.handle('clipboard:text', (_e, text) => { disarmSecondPaste(); clipboard.writeText(text); return true; });
+// одна картинка в буфер как изображение («Скопировать как картинку» в редакторе)
+ipcMain.handle('clipboard:image', (_e, png) => {
+  disarmSecondPaste();
+  clipboard.writeImage(nativeImage.createFromBuffer(Buffer.from(png)));
+  const ok = clipboard.availableFormats().some((f) => f.startsWith('image/'));
+  log(`copy image ${Math.round(png.byteLength / 1024)}KB ok=${ok}`);
+  if (ok && panelWin && !panelWin.isDestroyed()) panelWin.webContents.send('panel:image-copied');
+  return { ok };
+});
 ipcMain.handle('panel:expand', (_e, on) => { setPanelExpanded(on); return panelExpanded; });
 
 ipcMain.on('panel:hide', () => { if (panelWin) panelWin.hide(); });
@@ -760,8 +917,12 @@ function accLabel(acc) {
   }).join('+');
 }
 
-const hotkeyHandlers = { capture: () => startCapture(), panel: () => togglePanel(), copy: () => copyFromHotkey() };
-const hotkeyStatus = { capture: false, panel: false, copy: false };
+const hotkeyHandlers = {
+  capture: () => startCapture(), panel: () => togglePanel(), copy: () => copyFromHotkey(),
+  repeat: () => startCapture(null, { repeat: true }),
+};
+const hotkeyStatus = { capture: false, panel: false, copy: false, repeat: false };
+const GLOBAL_HOTKEYS = ['capture', 'panel', 'copy', 'repeat']; // голос — только внутри редактора
 
 function tryRegister(acc, fn) {
   try { return globalShortcut.register(acc, fn); } catch (e) { log(`hotkey ${acc}: ${e.message}`); return false; }
@@ -770,8 +931,8 @@ function tryRegister(acc, fn) {
 function registerHotkeys() {
   globalShortcut.unregisterAll();
   const hk = hotkeys();
-  for (const name of ['capture', 'panel', 'copy']) hotkeyStatus[name] = tryRegister(hk[name], hotkeyHandlers[name]);
-  log(`hotkeys: ${['capture', 'panel', 'copy'].map((n) => `${n}=${hk[n]}:${hotkeyStatus[n]}`).join(' ')}`);
+  for (const name of GLOBAL_HOTKEYS) hotkeyStatus[name] = tryRegister(hk[name], hotkeyHandlers[name]);
+  log(`hotkeys: ${GLOBAL_HOTKEYS.map((n) => `${n}=${hk[n]}:${hotkeyStatus[n]}`).join(' ')}`);
   if (tray) rebuildTrayMenu();
   return hotkeyStatus;
 }
@@ -882,8 +1043,10 @@ function rebuildTrayMenu() {
   const hk = hotkeys();
   tray.setToolTip(`${APP_TITLE} · ${accLabel(hk.capture)}`);
   const menu = Menu.buildFromTemplate([
-    { label: `Новый снимок\t${accLabel(hk.capture)}`, click: () => startCapture() },
+    ...(update ? [{ label: `Скачать новую версию ${update.version}`, click: openRelease }, { type: 'separator' }] : []),
+    { label: `${capturePaused ? 'Вернуться к свёрнутому снимку' : 'Новый снимок'}\t${accLabel(hk.capture)}`, click: () => startCapture() },
     { label: `Показать / скрыть панель\t${accLabel(hk.panel)}`, click: togglePanel },
+    { label: `Повторить прошлую область\t${accLabel(hk.repeat)}`, click: () => startCapture(null, { repeat: true }) },
     { label: `Скопировать всё для чата\t${accLabel(hk.copy)}`, click: () => copyFromHotkey() },
     { type: 'separator' },
     {
@@ -947,6 +1110,9 @@ app.whenReady().then(() => {
   if (!st.capture) notify(`Не удалось занять ${accLabel(hk.capture)}: клавиша занята другой программой. Поменяй её в настройках панели.`);
   if (!st.panel) notify(`Не удалось занять ${accLabel(hk.panel)}. Поменяй клавишу в настройках панели.`);
   if (!st.copy) notify(`Не удалось занять ${accLabel(hk.copy)} для «Скопировать всё». Поменяй клавишу в настройках панели.`);
+  // обновления: через 20 с после запуска и потом раз в 6 часов
+  setTimeout(() => checkUpdates(), 20000);
+  setInterval(() => checkUpdates(), 6 * 3600 * 1000);
   showPanel(false);
 });
 
@@ -1018,7 +1184,69 @@ async function selfTest() {
         await new Promise((r) => setTimeout(r, 200));
         await selfShot(captureWin, 'editor-note');
         await captureWin.webContents.executeJavaScript("closeNote(false); true");
+        result.editor = await captureWin.webContents.executeJavaScript(`(() => {
+          const r = ed.canvas.getBoundingClientRect();
+          const at = (ix, iy) => [r.left + ix / ed.canvas.width * r.width, r.top + iy / ed.canvas.height * r.height];
+          const mouse = (type, ix, iy, tgt) => { const [cx, cy] = at(ix, iy); (tgt || window).dispatchEvent(new MouseEvent(type, { clientX: cx, clientY: cy, button: 0, bubbles: true, cancelable: true })); };
+          const key = (code, k, shift) => { comment.focus(); comment.dispatchEvent(new KeyboardEvent('keydown', { code, key: k, ctrlKey: true, shiftKey: !!shift, bubbles: true, cancelable: true })); };
+          const out = { n0: state.annotations.length };
+          setTool('marker');
+          mouse('mousedown', 300, 500, ed.canvas); mouse('mousemove', 700, 560); mouse('mouseup', 700, 560);
+          const m = state.annotations[state.annotations.length - 1];
+          out.marker = { n: state.annotations.length, type: m.type, color: m.color };
+          key('KeyZ', 'я'); out.afterUndo = state.annotations.length;
+          key('KeyY', 'н'); out.afterRedo = state.annotations.length;
+          const mk = state.annotations[state.annotations.length - 1];
+          const x0 = Math.min(mk.x1, mk.x2);
+          mouse('mousedown', x0, 530, ed.canvas); mouse('mousemove', x0 + 60, 590); mouse('mouseup', x0 + 60, 590);
+          out.moved = Math.round(Math.min(mk.x1, mk.x2) - x0);
+          out.selected = state.selected === mk;
+          key('KeyZ', 'я');
+          const back = state.annotations[state.annotations.length - 1];
+          out.afterMoveUndo = Math.round(Math.min(back.x1, back.x2) - x0);
+          key('KeyY', 'н');
+          state.selected = state.annotations[state.annotations.length - 1]; render();
+          setTool('arrow');
+          return out;
+        })()`);
+        await new Promise((r) => setTimeout(r, 150));
+        await selfShot(captureWin, 'editor-marker');
+        // линейка (сама выравнивается), пипетка, список «Ещё»
+        const exec = (code) => captureWin.webContents.executeJavaScript(code);
+        result.tools = await exec(`(() => {
+          const r = ed.canvas.getBoundingClientRect();
+          const at = (ix, iy) => [r.left + ix / ed.canvas.width * r.width, r.top + iy / ed.canvas.height * r.height];
+          const mouse = (type, ix, iy, tgt) => { const [cx, cy] = at(ix, iy); (tgt || window).dispatchEvent(new MouseEvent(type, { clientX: cx, clientY: cy, button: 0, bubbles: true, cancelable: true })); };
+          const out = {};
+          state.selected = null;
+          setTool('ruler');
+          out.moreLabel = document.querySelector('#moreLabel').textContent;
+          mouse('mousedown', 300, 900, ed.canvas); mouse('mousemove', 700, 912); mouse('mouseup', 700, 912);
+          const ru = state.annotations[state.annotations.length - 1];
+          out.ruler = { type: ru.type, snapped: ru.y1 === ru.y2, text: ShotDraw.rulerText(ru), scale: ru.scale };
+          setTool('pick');
+          mouse('mousedown', 50, 50, ed.canvas);
+          out.pickMsg = document.querySelector('#msg').textContent; out.toolAfterPick = state.tool;
+          document.querySelector('#moreBtn').click(); out.menuOpen = !moreMenu.hidden;
+          state.selected = null; render();
+          return out;
+        })()`);
+        await new Promise((r) => setTimeout(r, 200));
+        result.tools.clipboardHex = clipboard.readText();
+        await selfShot(captureWin, 'editor-more');
+        await exec('closeMore(); true');
+        // свернуть снимок и вернуться той же клавишей: разметка должна остаться
+        const kept = await exec('state.annotations.length');
+        await exec('pauseCapture(); true');
+        await wait(() => capturePaused, 3000);
+        result.pause = { paused: capturePaused, hidden: !captureWin.isVisible() };
+        const back = new Promise((r) => ipcMain.once('capture:ready', r));
+        startCapture();
+        await back;
+        result.pause.resumed = !capturePaused && captureWin.isVisible();
+        result.pause.kept = (await exec('state.annotations.length')) === kept && (await exec('state.mode')) === 'edit';
       }
+      result.lastCrop = await captureWin.webContents.executeJavaScript('[ed.canvas.width, ed.canvas.height]');
       t = now();
       captureWin.webContents.executeJavaScript('done(); true');
       await wait(() => !captureWin.isVisible(), 10000);
@@ -1026,6 +1254,22 @@ async function selfTest() {
       await wait(() => queue.length > before, 15000);
       result.savedAfterEnter.push(now() - t);
     }
+    // «Повторить прошлую область»: сразу редактор с тем же размером, что и последний снимок
+    {
+      const ready = new Promise((r) => ipcMain.once('capture:ready', r));
+      startCapture(null, { repeat: true });
+      await ready;
+      const st = await captureWin.webContents.executeJavaScript('({ mode: state.mode, size: [ed.canvas.width, ed.canvas.height] })');
+      result.repeat = { mode: st.mode, sameSize: st.size.join() === result.lastCrop.join(), saved: Boolean(settings.lastRegion) };
+      // «Скопировать как картинку»: в буфере изображение, редактор закрыт, в очередь ничего не добавилось
+      const q0 = queue.length;
+      await captureWin.webContents.executeJavaScript('copyImage().then(() => true)');
+      await wait(() => !captureOpen, 5000);
+      result.copyImage = { closed: !captureOpen, queued: queue.length - q0, formats: clipboard.availableFormats().join(',') };
+      if (captureOpen) closeCapture();
+    }
+    result.isNewer = [isNewer('0.2.10', '0.2.9'), isNewer('v0.3.0', '0.2.1'), isNewer('0.2.1', '0.2.1'), isNewer('0.2.0', '0.2.1')].join();
+    { const u = await checkUpdates(); result.updateCheck = { ok: u.ok, current: u.current, latest: u.latest, error: u.error }; }
     // разбор по шагам сборки одного снимка в панели
     result.composeSteps = await panelWin.webContents.executeJavaScript(`(async () => {
       const r = {}; let t = performance.now();
@@ -1047,6 +1291,14 @@ async function selfTest() {
     await panelWin.webContents.executeJavaScript('copyAll().then(() => true)');
     result.exportDirs = (await fs.promises.readdir(exportDir, { withFileTypes: true }))
       .filter((d) => d.isDirectory()).map((d) => `${d.name}:${fs.readdirSync(path.join(exportDir, d.name)).length}`);
+    // текст со снимка (OCR Windows) — по первому снимку очереди
+    result.ocr = await panelWin.webContents.executeJavaScript(`(async () => {
+      const t = performance.now();
+      const bytes = await api.invoke('shot:bytes', items[0].id);
+      const img = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+      const r = await api.invoke('ocr:copy', await ShotDraw.encodePng(ShotDraw.ocrCanvas(img)));
+      return { ok: r.ok, lines: r.lines, error: r.error, ms: Math.round(performance.now() - t), sample: (r.text || '').slice(0, 60) };
+    })()`);
     await wait(() => false, 600);
     result.historyEntries = (await readHistory()).length;
     // панель за краем экрана: вкладки «Снимки», «История», «Настройки»

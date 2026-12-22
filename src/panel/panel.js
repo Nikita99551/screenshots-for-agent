@@ -76,6 +76,7 @@ function render() {
         <div class="actions">
           <button class="icon-btn" data-act="up" title="Выше"><svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg></button>
           <button class="icon-btn" data-act="down" title="Ниже"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+          <button class="icon-btn" data-act="ocr" title="Скопировать текст со снимка"><svg viewBox="0 0 24 24"><path d="M5 7V5h14v2M12 5v14M9 19h6"/></svg></button>
           <button class="icon-btn" data-act="edit" title="Изменить разметку"><svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></button>
           <button class="icon-btn" data-act="delete" title="Удалить"><svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
         </div>
@@ -112,12 +113,32 @@ $('#list').addEventListener('click', async (e) => {
   switch (el.dataset.act) {
     case 'edit': api.send('queue:edit', id); break;
     case 'mic': Voice.toggle(el.closest('.field').querySelector('textarea'), el); break;
+    case 'ocr': ocrShot(id, el); break;
     case 'delete': await api.invoke('queue:delete', id); break;
     case 'up': await api.invoke('queue:move', { id, dir: -1 }); break;
     case 'down': await api.invoke('queue:move', { id, dir: 1 }); break;
     default: break;
   }
 });
+
+// ---------- текст со снимка (OCR Windows, без интернета) ----------
+const linesWord = (n) => (n % 10 === 1 && n % 100 !== 11 ? 'строка' : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 'строки' : 'строк'));
+async function ocrShot(id, btn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const bytes = await api.invoke('shot:bytes', id);
+    const img = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const res = await api.invoke('ocr:copy', await ShotDraw.encodePng(ShotDraw.ocrCanvas(img)));
+    if (!res.ok) showError(`Не удалось распознать текст: ${esc(res.error)}`);
+    else if (!res.lines) toast('Текста на снимке не нашлось.');
+    else toast(`Текст со снимка скопирован: ${res.lines} ${linesWord(res.lines)}. Вставить — <b>Ctrl+V</b>.`, 'ok');
+  } catch (e) {
+    showError(`Не удалось распознать текст: ${esc(e.message)}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 // ---------- порядок перетаскиванием ----------
 // Карточка становится перетаскиваемой, только когда её взяли за номер или миниатюру:
@@ -385,7 +406,9 @@ function paintHotkeys() {
     b.title = name !== 'voice' && cfg.hotkeyStatus[name] === false ? 'Не удалось занять: клавиша занята другой программой' : '';
   });
   $('#captureKeyHint').textContent = Keys.label(cfg.hotkeys.capture || '');
-  $('#new').title = `Новый снимок (${Keys.label(cfg.hotkeys.capture || '')})`;
+  capturePaused = Boolean(cfg.capturePaused);
+  paintPaused();
+  $('#optHideOnBlur').checked = cfg.hideOnBlur !== false;
   $('#hide').title = `Скрыть панель (${Keys.label(cfg.hotkeys.panel || '')})`;
   if (!$('#copy').classList.contains('done')) $('#copy').title = copyTitle();
 }
@@ -441,6 +464,22 @@ async function loadSettings() {
   render();
 }
 
+// ---------- обновления ----------
+function showUpdate(u) {
+  $('#updBar').hidden = !u;
+  if (u) $('#updVer').textContent = u.version;
+}
+api.on('app:update', showUpdate);
+api.invoke('app:update-info').then((i) => { showUpdate(i.update); $('#verInfo').textContent = `Версия ${i.current}`; });
+$('#updOpen').addEventListener('click', () => api.send('app:open-release'));
+$('#updCheck').addEventListener('click', async () => {
+  const info = $('#verInfo');
+  info.textContent = 'Проверяю…';
+  const r = await api.invoke('app:check-update');
+  if (!r.ok) info.textContent = `Версия ${r.current} · проверить не удалось`;
+  else info.textContent = r.update ? `Версия ${r.current} · вышла ${r.update.version}` : `Версия ${r.current} · это последняя`;
+});
+
 // ---------- голосовой ввод (локальный GigaAM) ----------
 Voice.onMessage((code) => showError(esc(Voice.messageText(code))));
 async function refreshStt() {
@@ -453,5 +492,25 @@ async function refreshStt() {
 refreshStt();
 
 api.on('queue:changed', (q) => { items = q; render(); });
+
+// ---------- свёрнутый снимок: кнопка «+» становится «вернуться» ----------
+const NEW_ICON = $('#new').innerHTML;
+let capturePaused = false;
+function paintPaused() {
+  const b = $('#new');
+  b.classList.toggle('resume', capturePaused);
+  b.innerHTML = capturePaused ? '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>' : NEW_ICON;
+  const key = Keys.label(cfg.hotkeys.capture || '');
+  b.title = capturePaused ? `Вернуться к свёрнутому снимку (${key})` : `Новый снимок (${key})`;
+}
+api.on('capture:paused', (on) => { capturePaused = on; paintPaused(); });
+
+// «Скопировать как картинку» из редактора: галочка на пилюле, как после «скопировать всё»
+api.on('panel:image-copied', () => {
+  flashCopyDone(1);
+  $('#copy').title = 'Картинка скопирована. Вставь её: Ctrl+V';
+  if (expanded) toast('Картинка скопирована. Вставь её в Figma или чат: <b>Ctrl+V</b>.', 'ok');
+});
+$('#optHideOnBlur').addEventListener('change', (e) => api.invoke('settings:set-hide-on-blur', e.target.checked));
 loadSettings();
 api.invoke('queue:get').then((q) => { items = q; render(); });

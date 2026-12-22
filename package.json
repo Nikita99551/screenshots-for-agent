@@ -1,6 +1,6 @@
 {
   "name": "screenshots-for-agent",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Серия скриншотов с разметкой и комментариями для вставки в чат с ИИ-агентом",
   "author": "Nikita99551",
   "license": "MIT",
@@ -29,7 +29,7 @@
       "package.json"
     ],
     "extraResources": [
-      { "from": "scripts", "to": "scripts", "filter": ["helper.ps1", "copy-to-clipboard.ps1"] },
+      { "from": "scripts", "to": "scripts", "filter": ["helper.ps1", "copy-to-clipboard.ps1", "ocr.ps1"] },
       { "from": "stt", "to": "stt", "filter": ["stt_server.py"] },
       { "from": "build/python", "to": "python", "filter": ["**/*", "!**/__pycache__/**", "!**/tests/**"] }
     ],

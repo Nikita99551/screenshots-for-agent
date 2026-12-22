@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 
 const COLORS = ['#FF3B30', '#FF9500', '#FFD60A', '#34C759', '#0A84FF', '#BF5AF2', '#FFFFFF', '#111111'];
-const TOOL_KEYS = { a: 'arrow', ф: 'arrow', r: 'rect', к: 'rect', m: 'num', ь: 'num', n: 'num', т: 'num', p: 'pen', з: 'pen', b: 'blur', и: 'blur' };
+const TOOL_KEYS = { a: 'arrow', ф: 'arrow', r: 'rect', к: 'rect', m: 'num', ь: 'num', n: 'num', т: 'num', p: 'pen', з: 'pen', b: 'blur', и: 'blur', h: 'marker', р: 'marker', l: 'ruler', д: 'ruler', i: 'pick', ш: 'pick' };
 
 const state = {
   mode: 'idle',
@@ -18,6 +18,11 @@ const state = {
   drawing: null,       // текущая фигура в процессе рисования
   hits: [],            // прямоугольники плашек меток (для клика)
   noteFor: null,       // аннотация, заметка которой сейчас редактируется
+  selected: null,      // выделенная фигура: её можно двигать и растягивать за ручки
+  markerColor: '#FFD60A', // у маркера свой цвет (по умолчанию жёлтый), у остальных инструментов — общий
+  lastRegion: null,    // прошлая область на этом экране (Пробел — снять её же)
+  ocrBusy: false,
+  prevTool: 'arrow',   // инструмент до пипетки: после взятия цвета возвращаемся к нему
   saving: false,
   voiceKey: 'Control+Space',
 };
@@ -223,7 +228,7 @@ window.addEventListener('mouseup', (e) => {
   showSelBar();
 });
 
-function cropAndEdit(r) {
+function cropAndEdit(r, auto = false) {
   // r в CSS-пикселях окна; изображение экрана — в физических.
   const k = (state.screen.naturalWidth || state.screen.width) / window.innerWidth;
   const sx = Math.round(r.x * k); const sy = Math.round(r.y * k);
@@ -231,7 +236,26 @@ function cropAndEdit(r) {
   const c = ShotDraw.makeCanvas(sw, sh);
   c.getContext('2d', { willReadFrequently: true }).drawImage(state.screen, sx, sy, sw, sh, 0, 0, sw, sh);
   state.img = c; // PNG кодируется только при сохранении, в фоновом потоке
+  if (!auto) api.send('capture:region', { x: r.x, y: r.y, w: r.w, h: r.h, vw: window.innerWidth, vh: window.innerHeight });
   enterEdit();
+}
+
+// Прошлая область в координатах текущего окна (если масштаб экрана с тех пор поменялся — пересчитать).
+function fitRegion(r) {
+  if (!r || !r.vw || !r.vh) return null;
+  const kx = window.innerWidth / r.vw; const ky = window.innerHeight / r.vh;
+  const out = { x: r.x * kx, y: r.y * ky, w: r.w * kx, h: r.h * ky };
+  return out.w >= 5 && out.h >= 5 ? out : null;
+}
+
+// Пробел на экране выделения: взять прошлую область (с подгонкой — рамкой, которую можно поправить).
+function useLastRegion() {
+  if (!state.lastRegion) return;
+  $('#selHint').style.display = 'none';
+  if (!adjustOn) { cropAndEdit(state.lastRegion); return; }
+  sel.rect = { ...state.lastRegion };
+  drawSelect();
+  showSelBar();
 }
 
 // ---------------- редактор ----------------
@@ -278,6 +302,7 @@ function render() {
   state.hits = [];
   const list = state.drawing ? [...state.annotations, state.drawing] : state.annotations;
   ShotDraw.drawAnnotations(ctx, list, { source: state.img, prefix: state.index, hits: state.hits, focus: state.noteFor });
+  if (state.selected && !state.drawing && state.annotations.includes(state.selected)) drawSelection(ctx, state.selected);
 }
 
 function toImg(e) {
@@ -324,8 +349,11 @@ function placeNoteBox() {
   noteBox.style.top = `${cy}px`;
 }
 
-function openNote(a) {
+let noteUndo = null; // список фигур до правки заметки (для Ctrl+Z); у только что нарисованной фигуры не нужен
+function openNote(a, fresh = false) {
+  noteUndo = fresh ? null : { before: cloneList(state.annotations), note: a.note || '' };
   state.noteFor = a;
+  state.selected = a;
   $('#noteLabel').textContent = labelOf(a);
   noteInput.value = a.note || '';
   noteBox.hidden = false;
@@ -341,6 +369,8 @@ function closeNote(focusComment = true) {
   const a = state.noteFor;
   a.note = noteInput.value.trim();
   if (!a.note) delete a.note;
+  if (noteUndo && (a.note || '') !== noteUndo.note) pushHistory(noteUndo.before);
+  noteUndo = null;
   state.noteFor = null;
   noteBox.hidden = true;
   render();
@@ -349,6 +379,7 @@ function closeNote(focusComment = true) {
 
 noteInput.addEventListener('input', () => {
   if (!state.noteFor) return;
+  lastEdit = 'text';
   state.noteFor.note = noteInput.value;
   $('#noteLabel').textContent = labelOf(state.noteFor);
   render();
@@ -356,7 +387,10 @@ noteInput.addEventListener('input', () => {
 $('#noteDel').addEventListener('click', () => {
   const a = state.noteFor;
   if (!a) return;
+  pushHistory();
+  noteUndo = null;
   state.annotations = state.annotations.filter((b) => b !== a);
+  state.selected = null;
   state.noteFor = null;
   noteBox.hidden = true;
   render();
@@ -364,63 +398,241 @@ $('#noteDel').addEventListener('click', () => {
 });
 noteMic.addEventListener('click', () => Voice.toggle(noteInput, noteMic));
 
+// ---------------- фигуры: выбор, перемещение, растягивание ----------------
+const RESIZABLE = new Set(['rect', 'blur', 'marker']);
+
+function boxOf(a) {
+  if (a.type === 'num') { const r = Math.max(10, a.width * 3); return { x: a.x - r, y: a.y - r, w: r * 2, h: r * 2 }; }
+  if (a.type === 'pen') {
+    let x1 = Infinity; let y1 = Infinity; let x2 = -Infinity; let y2 = -Infinity;
+    for (const [x, y] of a.points) { x1 = Math.min(x1, x); y1 = Math.min(y1, y); x2 = Math.max(x2, x); y2 = Math.max(y2, y); }
+    return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+  }
+  return { x: Math.min(a.x1, a.x2), y: Math.min(a.y1, a.y2), w: Math.abs(a.x2 - a.x1), h: Math.abs(a.y2 - a.y1) };
+}
+
+// Ручки выделенной фигуры: концы стрелки, углы рамки, размытия и маркера.
+function handlesOf(a) {
+  if (a.type === 'arrow' || a.type === 'ruler') return [['p1', a.x1, a.y1], ['p2', a.x2, a.y2]];
+  if (!RESIZABLE.has(a.type)) return [];
+  const b = boxOf(a);
+  return [['nw', b.x, b.y], ['ne', b.x + b.w, b.y], ['sw', b.x, b.y + b.h], ['se', b.x + b.w, b.y + b.h]];
+}
+
+function segDist(x, y, x1, y1, x2, y2) {
+  const dx = x2 - x1; const dy = y2 - y1; const len2 = dx * dx + dy * dy || 1;
+  const t = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / len2));
+  return Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
+}
+
+// Верхняя фигура под курсором. Рамку, размытие и маркер берём за край, а внутри — только уже выделенную:
+// иначе поверх большой области нельзя было бы нарисовать новую фигуру.
+function shapeAt(x, y, tol) {
+  for (let i = state.annotations.length - 1; i >= 0; i--) {
+    const a = state.annotations[i];
+    const t = tol + (a.width || 0) / 2;
+    if (a.type === 'arrow' || a.type === 'ruler') { if (segDist(x, y, a.x1, a.y1, a.x2, a.y2) <= t) return a; continue; }
+    if (a.type === 'num') { if (Math.hypot(x - a.x, y - a.y) <= Math.max(t, a.width * 3)) return a; continue; }
+    if (a.type === 'pen') {
+      const p = a.points;
+      if (p.length === 1 && Math.hypot(x - p[0][0], y - p[0][1]) <= t) return a;
+      for (let j = 1; j < p.length; j++) if (segDist(x, y, p[j - 1][0], p[j - 1][1], p[j][0], p[j][1]) <= t) return a;
+      continue;
+    }
+    const b = boxOf(a);
+    if (x < b.x - t || x > b.x + b.w + t || y < b.y - t || y > b.y + b.h + t) continue;
+    const nearEdge = Math.min(Math.abs(x - b.x), Math.abs(x - b.x - b.w), Math.abs(y - b.y), Math.abs(y - b.y - b.h)) <= t;
+    if (nearEdge || a === state.selected) return a;
+  }
+  return null;
+}
+
+function handleAt(a, x, y, tol) {
+  for (const [name, hx, hy] of handlesOf(a)) if (Math.abs(x - hx) <= tol && Math.abs(y - hy) <= tol) return name;
+  return null;
+}
+
+function moveShape(a, o, dx, dy) {
+  if (a.type === 'num') { a.x = o.x + dx; a.y = o.y + dy; return; }
+  if (a.type === 'pen') { a.points = o.points.map(([x, y]) => [x + dx, y + dy]); return; }
+  a.x1 = o.x1 + dx; a.y1 = o.y1 + dy; a.x2 = o.x2 + dx; a.y2 = o.y2 + dy;
+}
+
+function resizeShape(a, o, handle, x, y) {
+  if (handle === 'p1') { a.x1 = x; a.y1 = y; return; }
+  if (handle === 'p2') { a.x2 = x; a.y2 = y; return; }
+  const b = boxOf(o); // противоположный угол стоит на месте
+  a.x1 = handle.includes('w') ? b.x + b.w : b.x;
+  a.y1 = handle.includes('n') ? b.y + b.h : b.y;
+  a.x2 = x; a.y2 = y;
+}
+
+// Пунктир и ручки выделенной фигуры — только в редакторе, в готовую картинку не попадают.
+function drawSelection(ctx, a) {
+  const k = 1 / ed.scale; // размеры в пикселях экрана, а не снимка
+  const b = boxOf(a); const pad = 6 * k; const s = 10 * k;
+  ctx.save();
+  ctx.lineWidth = 1.5 * k;
+  if (a.type !== 'arrow' && a.type !== 'ruler') {
+    ctx.setLineDash([5 * k, 4 * k]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.strokeRect(b.x - pad, b.y - pad, b.w + pad * 2, b.h + pad * 2);
+    ctx.setLineDash([]);
+  }
+  ctx.fillStyle = '#fff';
+  ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+  for (const [, hx, hy] of handlesOf(a)) { ctx.fillRect(hx - s / 2, hy - s / 2, s, s); ctx.strokeRect(hx - s / 2, hy - s / 2, s, s); }
+  ctx.restore();
+}
+
+function deleteSelected() {
+  const a = state.selected;
+  if (!a) return;
+  if (state.noteFor) closeNote(false);
+  pushHistory();
+  state.annotations = state.annotations.filter((b) => b !== a);
+  state.selected = null;
+  render();
+}
+
 // ---------------- рисование ----------------
+let shapeDrag = null; // { a, handle, from, orig, before, moved } — тянем готовую фигуру
+const tolPx = () => Math.max(6, 8 / ed.scale);
+const labelAt = (x, y) => state.hits.find((h) => x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h);
+
 ed.canvas.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
   e.preventDefault();
   if (state.noteFor) closeNote(false);
   const [x, y] = toImg(e);
-  const hit = state.hits.find((h) => x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h);
-  if (hit) { openNote(hit.a); return; } // клик по номеру метки — редактировать её заметку
+  if (state.tool === 'pick') { pickColor(x, y); return; }
+  const tol = tolPx();
+  // ручка выделенной фигуры — растянуть; фигура или её номер — выделить и двигать (клик без движения — заметка)
+  const handle = state.selected && handleAt(state.selected, x, y, tol);
+  const label = handle ? null : labelAt(x, y);
+  const a = handle ? state.selected : (label ? label.a : shapeAt(x, y, tol));
+  if (a) {
+    state.selected = a;
+    shapeDrag = { a, handle: handle || null, from: [x, y], orig: JSON.parse(JSON.stringify(a)), before: cloneList(state.annotations), moved: false };
+    render();
+    return;
+  }
+  // пустое место — новая фигура
+  state.selected = null;
   const width = strokeWidth();
-  const color = state.color;
+  const color = toolColor();
   if (state.tool === 'num') {
+    pushHistory();
     const pin = { type: 'num', x, y, color, width };
     state.annotations.push(pin);
-    openNote(pin);
+    openNote(pin, true);
     return;
   }
   if (state.tool === 'pen') state.drawing = { type: 'pen', points: [[x, y]], color, width };
   else state.drawing = { type: state.tool, x1: x, y1: y, x2: x, y2: y, color, width };
+  if (state.tool === 'ruler') state.drawing.scale = state.scaleFactor || 1;
   render();
 });
+
+// Пипетка: цвет точки исходного снимка (без разметки) → в буфер обмена.
+function pickColor(x, y) {
+  const [w, h] = imgSize(state.img);
+  const c = ShotDraw.makeCanvas(1, 1);
+  const cx = c.getContext('2d', { willReadFrequently: true });
+  cx.drawImage(state.img, Math.min(w - 1, Math.floor(x)), Math.min(h - 1, Math.floor(y)), 1, 1, 0, 0, 1, 1);
+  const d = cx.getImageData(0, 0, 1, 1).data;
+  const hex = `#${[d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+  api.invoke('clipboard:text', hex);
+  showMsg(`Цвет ${hex} скопирован. Вставить — Ctrl+V.`, 'ok');
+  const chip = document.createElement('span');
+  chip.className = 'chip'; chip.style.background = hex;
+  $('#msg').prepend(chip);
+  setTool(state.prevTool || 'arrow');
+  return hex;
+}
 
 window.addEventListener('mousemove', (e) => {
-  if (state.mode !== 'edit' || !state.drawing) return;
+  if (state.mode !== 'edit') return;
   const [x, y] = toImg(e);
-  if (state.drawing.type === 'pen') {
-    const pts = state.drawing.points; const last = pts[pts.length - 1];
-    if (Math.hypot(x - last[0], y - last[1]) > 1.5) pts.push([x, y]);
-  } else { state.drawing.x2 = x; state.drawing.y2 = y; }
-  render();
-});
-
-window.addEventListener('mouseup', (e) => {
-  if (state.mode !== 'edit' || !state.drawing) return;
-  const d = state.drawing; state.drawing = null;
-  const tooSmall = d.type === 'pen' ? d.points.length < 2 : Math.hypot(d.x2 - d.x1, d.y2 - d.y1) < 4;
-  if (tooSmall) {
-    // просто клик: если попали по рамке или стрелке — открыть её заметку
-    const [x, y] = toImg(e);
-    const shape = ShotDraw.hitShape(state.annotations, x, y, Math.max(6, 10 / ed.scale));
+  if (shapeDrag) {
+    const d = shapeDrag;
+    if (!d.moved && Math.hypot(x - d.from[0], y - d.from[1]) * ed.scale < 3) return; // дрожание руки при клике
+    d.moved = true;
+    if (d.handle) resizeShape(d.a, d.orig, d.handle, x, y);
+    else moveShape(d.a, d.orig, x - d.from[0], y - d.from[1]);
     render();
-    if (shape) openNote(shape);
     return;
   }
+  if (state.drawing) {
+    if (state.drawing.type === 'pen') {
+      const pts = state.drawing.points; const last = pts[pts.length - 1];
+      if (Math.hypot(x - last[0], y - last[1]) > 1.5) pts.push([x, y]);
+    } else { state.drawing.x2 = x; state.drawing.y2 = y; }
+    // линейка сама выравнивается по горизонтали и вертикали, если рука ушла меньше чем на ~5°
+    if (state.drawing.type === 'ruler') {
+      const d = state.drawing; const dx = Math.abs(d.x2 - d.x1); const dy = Math.abs(d.y2 - d.y1);
+      if (dy < dx * 0.09) d.y2 = d.y1; else if (dx < dy * 0.09) d.x2 = d.x1;
+    }
+    render();
+    return;
+  }
+  if (e.target !== ed.canvas) return;
+  if (state.tool === 'pick') { ed.canvas.style.cursor = ''; return; }
+  // курсор подсказывает: над фигурой — двигать, над ручкой — растянуть
+  const tol = tolPx();
+  const h = state.selected && handleAt(state.selected, x, y, tol);
+  let cur = '';
+  if (h) cur = h === 'p1' || h === 'p2' ? 'grab' : (h === 'nw' || h === 'se' ? 'nwse-resize' : 'nesw-resize');
+  else if (labelAt(x, y) || shapeAt(x, y, tol)) cur = 'move';
+  ed.canvas.style.cursor = cur;
+});
+
+window.addEventListener('mouseup', () => {
+  if (state.mode !== 'edit') return;
+  if (shapeDrag) {
+    const d = shapeDrag; shapeDrag = null;
+    if (d.moved) { pushHistory(d.before); render(); return; }
+    // просто клик по рамке, стрелке или метке — открыть её заметку
+    if (ShotDraw.MARKABLE.has(d.a.type)) openNote(d.a); else render();
+    return;
+  }
+  if (!state.drawing) return;
+  const d = state.drawing; state.drawing = null;
+  const tooSmall = d.type === 'pen' ? d.points.length < 2 : Math.hypot(d.x2 - d.x1, d.y2 - d.y1) < 4;
+  if (tooSmall) { render(); return; }
+  pushHistory();
   state.annotations.push(d);
+  state.selected = d;
   render();
-  if (d.type === 'rect' || d.type === 'arrow') openNote(d); // как в Snapik: нарисовал — сразу пишешь заметку
+  if (d.type === 'rect' || d.type === 'arrow') openNote(d, true); // как в Snapik: нарисовал — сразу пишешь заметку
 });
 
 function setTool(t) {
+  if (t === 'pick' && state.tool !== 'pick') state.prevTool = state.tool;
   state.tool = t;
-  document.querySelectorAll('#tools .tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
+  document.querySelectorAll('#tools [data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
+  // если выбран инструмент из «Ещё», кнопка показывает его название и подсвечивается
+  const inMenu = document.querySelector(`#moreMenu [data-tool="${t}"]`);
+  $('#moreBtn').classList.toggle('active', Boolean(inMenu));
+  $('#moreLabel').textContent = inMenu ? inMenu.dataset.name : 'Ещё';
+  paintSwatches();
 }
-document.querySelectorAll('#tools .tool').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
+document.querySelectorAll('#tools [data-tool]').forEach((b) => b.addEventListener('click', () => { setTool(b.dataset.tool); closeMore(); }));
 
-function setColor(c) {
-  state.color = c;
+const moreMenu = $('#moreMenu');
+function closeMore() { moreMenu.hidden = true; }
+$('#moreBtn').addEventListener('click', (e) => { e.stopPropagation(); moreMenu.hidden = !moreMenu.hidden; });
+moreMenu.addEventListener('click', () => closeMore()); // любой пункт закрывает список
+window.addEventListener('mousedown', (e) => { if (!moreMenu.hidden && !e.target.closest('.more')) closeMore(); }, true);
+
+const toolColor = () => (state.tool === 'marker' ? state.markerColor : state.color);
+function paintSwatches() {
+  const c = toolColor();
   document.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('active', s.dataset.color === c));
+}
+function setColor(c) {
+  if (state.tool === 'marker') state.markerColor = c; else state.color = c;
+  paintSwatches();
 }
 const colorsBox = $('#colors');
 for (const c of COLORS) {
@@ -431,21 +643,64 @@ for (const c of COLORS) {
 }
 setColor(COLORS[0]);
 
-function undo() {
-  const a = state.annotations.pop();
-  if (a && a === state.noteFor) { state.noteFor = null; noteBox.hidden = true; }
+// ---------------- отмена и повтор (Ctrl+Z / Ctrl+Y) ----------------
+// Перед каждым изменением разметки запоминается весь список фигур: нарисовать, удалить, сдвинуть, растянуть,
+// поменять заметку. Поэтому Ctrl+Z отменяет любое из этих действий, а Ctrl+Y возвращает отменённое.
+const hist = { undo: [], redo: [] };
+let lastEdit = null; // 'shape' или 'text': в поле, где только что печатали, Ctrl+Z отменяет набор текста
+function cloneList(list) { return list.map((a) => JSON.parse(JSON.stringify(a))); }
+function pushHistory(before = cloneList(state.annotations)) {
+  hist.undo.push(before);
+  if (hist.undo.length > 200) hist.undo.shift();
+  hist.redo = [];
+  lastEdit = 'shape';
+}
+function stepHistory(from, to) {
+  if (state.noteFor) closeNote(false);
+  if (!from.length) return;
+  to.push(cloneList(state.annotations));
+  state.annotations = from.pop();
+  state.selected = null;
   render();
 }
+function undo() { stepHistory(hist.undo, hist.redo); }
+function redo() { stepHistory(hist.redo, hist.undo); }
 $('#undo').addEventListener('click', undo);
+
+// ---------------- текст со снимка (OCR Windows, без интернета) ----------------
+const linesWord = (n) => (n % 10 === 1 && n % 100 !== 11 ? 'строка' : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 'строки' : 'строк'));
+async function ocrCopy() {
+  if (!state.img || state.ocrBusy) return;
+  state.ocrBusy = true;
+  $('#ocrBtn').disabled = true;
+  showMsg('Распознаю текст со снимка…');
+  try {
+    const png = await ShotDraw.encodePng(ShotDraw.ocrCanvas(state.img));
+    const res = await api.invoke('ocr:copy', png);
+    if (!res.ok) showMsg(`Не удалось распознать текст: ${res.error}`);
+    else if (!res.lines) showMsg('Текста на снимке не нашлось.');
+    else showMsg(`Текст со снимка скопирован: ${res.lines} ${linesWord(res.lines)}. Вставить — Ctrl+V.`, 'ok');
+  } catch (err) {
+    showMsg(`Не удалось распознать текст: ${err.message}`);
+  } finally {
+    state.ocrBusy = false;
+    $('#ocrBtn').disabled = false;
+  }
+}
+$('#ocrBtn').addEventListener('click', ocrCopy);
 
 // ---------------- голос ----------------
 let msgTimer;
-Voice.onMessage((code) => {
-  $('#msg').textContent = Voice.messageText(code);
+function showMsg(text, kind = '') {
+  const m = $('#msg');
+  m.textContent = text;
+  m.className = kind;
   clearTimeout(msgTimer);
-  msgTimer = setTimeout(() => { $('#msg').textContent = ''; }, 6000);
-});
+  msgTimer = setTimeout(() => { m.textContent = ''; m.className = ''; }, 6000);
+}
+Voice.onMessage((code) => showMsg(Voice.messageText(code)));
 mic.addEventListener('click', () => Voice.toggle(comment, mic));
+comment.addEventListener('input', () => { lastEdit = 'text'; });
 
 let voiceKeyDownAt = 0;
 let voiceStartedByKey = false;
@@ -496,12 +751,59 @@ async function done() {
 }
 $('#done').addEventListener('click', done);
 
+// «Скопировать как картинку»: этот снимок с разметкой — в буфер как изображение (Figma, Telegram, MAX).
+// Новый снимок при этом в очередь не попадает; у снимка из очереди сохраняются правки разметки.
+async function copyImage() {
+  if (state.saving || !state.img) return;
+  state.saving = true;
+  try {
+    if (Voice.isActive()) await Voice.stop();
+    if (state.noteFor) closeNote(false);
+    const withCaption = localStorage.getItem('caption') !== '0'; // та же настройка, что у «скопировать всё»
+    const canvas = ShotDraw.compose(state.img, state.annotations, null, comment.value.trim(), withCaption);
+    const res = await api.invoke('clipboard:image', await ShotDraw.encodePng(canvas));
+    if (!res.ok) { showMsg('Не удалось положить картинку в буфер: он занят другой программой. Попробуй ещё раз.'); state.saving = false; return; }
+    const edit = state.editId ? { id: state.editId, width: ed.canvas.width, height: ed.canvas.height, annotations: state.annotations, comment: comment.value.trim() } : null;
+    api.send('capture:hide');
+    if (edit) await api.invoke('capture:save', edit);
+  } catch (err) {
+    showMsg(`Не удалось скопировать картинку: ${err.message}`);
+    state.saving = false;
+  }
+}
+$('#copyImgBtn').addEventListener('click', copyImage);
+
+// ---------------- свернуть снимок и вернуться ----------------
+// Окно снимка закрывает весь экран. «Свернуть» прячет его, ничего не сбрасывая: можно посмотреть другое окно
+// и вернуться той же клавишей, что делает снимок. Если сворачивать нечего (область ещё не выделена) — просто отмена.
+function hasWork() {
+  return state.mode === 'edit' || (state.mode === 'select' && Boolean(sel.rect) && !sel.drag && sel.rect.w >= 5 && sel.rect.h >= 5);
+}
+function pauseCapture() {
+  if (state.mode === 'idle' || state.saving) return;
+  if (!hasWork()) { cancel(); return; }
+  closeMore();
+  if (Voice.isActive()) Voice.stop();
+  api.send('capture:pause');
+}
+$('#pauseBtn').addEventListener('click', pauseCapture);
+$('#selPause').addEventListener('click', pauseCapture);
+api.on('capture:ask-pause', pauseCapture);
+api.on('capture:resumed', async () => {
+  if (state.mode === 'select') drawSelect(); else render();
+  await nextFrame();
+  api.send('capture:ready');
+  window.focus();
+  if (state.mode === 'edit') { if (state.noteFor) noteInput.focus(); else comment.focus(); }
+});
+
 function handleKey(e) {
   if (state.mode === 'idle') return;
   if (Keys.matches(e, state.voiceKey)) { e.preventDefault(); if (state.mode === 'edit') onVoiceKeyDown(e); return; }
   const inNote = e.target === noteInput;
   if (e.key === 'Escape') {
     e.preventDefault();
+    if (!moreMenu.hidden) { closeMore(); return; }
     if (Voice.isActive()) { Voice.cancel(); return; } // Esc во время записи — только отменить запись
     if (inNote || state.noteFor) { closeNote(); return; }
     cancel();
@@ -509,18 +811,32 @@ function handleKey(e) {
   }
   if (state.mode === 'select') {
     if (e.key === 'Enter' && sel.rect && !sel.drag) { e.preventDefault(); confirmSel(); }
+    if (e.code === 'Space' && !sel.rect && !sel.drag && state.lastRegion) { e.preventDefault(); useLastRegion(); }
     return;
   }
   if (state.mode !== 'edit') return;
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); done(); return; } // Ctrl+Enter — сохранить откуда угодно
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.code === 'KeyC') { e.preventDefault(); copyImage(); return; }
+  // Ctrl+Z / Ctrl+Y (и Ctrl+Shift+Z) — по физической клавише, чтобы работало и в русской раскладке
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === 'KeyZ' || e.code === 'KeyY')) {
+    const field = inNote ? noteInput : (e.target === comment ? comment : null);
+    if (field && field.value && lastEdit === 'text') return; // в поле с только что набранным текстом — отмена набора
+    e.preventDefault();
+    if (e.code === 'KeyY' || e.shiftKey) redo(); else undo();
+    return;
+  }
   if (inNote) {
     if (e.key === 'Enter') { e.preventDefault(); closeNote(); }
     return; // остальное — обычный ввод заметки
   }
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); done(); return; }
+  // Delete / Backspace — удалить выделенную фигуру (в поле комментария — только если оно пустое)
+  if ((e.key === 'Delete' || e.key === 'Backspace') && state.selected && !(e.target === comment && comment.value)) {
+    e.preventDefault(); deleteSelected(); return;
+  }
   if (e.target === comment) return; // остальные клавиши — обычный ввод текста
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'KeyT') { e.preventDefault(); ocrCopy(); return; }
   const tool = TOOL_KEYS[e.key.toLowerCase()];
   if (tool) { setTool(tool); e.preventDefault(); }
   const digit = parseInt(e.key, 10);
@@ -537,13 +853,18 @@ function reset() {
   state.mode = 'idle';
   state.screen = null; state.img = null; state.editId = null; state.index = null;
   state.annotations = []; state.drawing = null; state.saving = false; state.hits = []; state.noteFor = null;
+  state.selected = null; state.lastRegion = null;
+  hist.undo = []; hist.redo = []; lastEdit = null; noteUndo = null; shapeDrag = null;
+  $('#lastHint').hidden = true;
+  closeMore();
+  if (state.tool === 'pick') setTool(state.prevTool || 'arrow');
   sel.rect = null; sel.drag = null;
   $('#selBar').hidden = true;
   sel.canvas.style.cursor = '';
   comment.value = '';
   noteInput.value = '';
   noteBox.hidden = true;
-  $('#msg').textContent = '';
+  $('#msg').textContent = ''; $('#msg').className = '';
   $('#done').disabled = false;
   $('#selHint').style.display = '';
   $('#selSize').style.display = 'none';
@@ -561,6 +882,11 @@ api.on('capture:init', async (payload) => {
   state.index = payload.index ?? null;
   if (payload.voiceKey) state.voiceKey = payload.voiceKey;
   $('#voiceKeyHint').textContent = Keys.label(state.voiceKey);
+  if (payload.scaleFactor) state.scaleFactor = payload.scaleFactor;
+  const backKey = Keys.label(payload.captureKey || 'Control+Shift+S');
+  document.querySelectorAll('.pauseKey').forEach((k) => { k.textContent = backKey; });
+  const pauseTitle = `Свернуть снимок, чтобы посмотреть другое окно. Разметка сохранится. Вернуться — ${backKey}`;
+  $('#pauseBtn').title = pauseTitle; $('#selPause').title = pauseTitle;
   if (payload.mode === 'edit') {
     state.editId = payload.item.id;
     state.annotations = (payload.item.annotations || []).map((a) => ({ ...a }));
@@ -576,6 +902,10 @@ api.on('capture:init', async (payload) => {
     state.mode = 'select';
     $('#select').classList.add('active');
     setupSelect();
+    state.lastRegion = fitRegion(payload.lastRegion);
+    $('#lastHint').hidden = !state.lastRegion;
+    // «Повторить прошлую область»: сразу в редактор с той же областью
+    if (payload.autoRegion && state.lastRegion) cropAndEdit(state.lastRegion, true);
   }
   const tSetup = performance.now() - t0;
   await nextFrame();

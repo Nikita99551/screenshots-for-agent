@@ -23,6 +23,10 @@
 
   .icon-btn { width: 28px; height: 28px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; padding: 0; }
   .icon-btn:hover { background: rgba(255,255,255,.09); color: var(--text); }
+  /* есть свёрнутый снимок: кнопка «+» превращается в «вернуться» и мягко мигает */
+  .icon-btn.resume, .icon-btn.resume:hover { background: var(--accent); color: #fff; animation: resumePulse 1.6s ease-in-out infinite; }
+  @keyframes resumePulse { 50% { box-shadow: 0 0 0 4px rgba(208, 64, 15, .35); } }
+  @media (prefers-reduced-motion: reduce) { .icon-btn.resume { animation: none; } }
   .icon-btn:disabled { opacity: .35; cursor: default; background: transparent; color: var(--muted); }
   .icon-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .btn { height: 34px; border: 0; border-radius: 10px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; }
@@ -56,6 +60,10 @@
   .full { display: none; flex: 1 1 auto; flex-direction: column; min-height: 0; border-top: 1px solid var(--card-border); }
   body.expanded .full { display: flex; }
   .tabs { flex: 0 0 auto; display: flex; gap: 4px; padding: 8px 10px 0; }
+  #updBar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; margin: 8px 10px 0; padding: 5px 5px 5px 12px; border-radius: 10px; background: rgba(52, 199, 89, .12); border: 1px solid rgba(52, 199, 89, .3); color: #c8f5d3; font-size: 12px; }
+  #updBar[hidden] { display: none; }
+  #updBar b { color: #fff; }
+  #updBar .btn { margin-left: auto; }
   .tab { flex: 1; height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: inherit; font-weight: 600; cursor: pointer; }
   .tab:hover { background: rgba(255,255,255,.05); color: var(--text); }
   .tab.active { background: rgba(255,255,255,.09); color: var(--text); }
@@ -147,6 +155,7 @@
   </div>
 
   <div class="full">
+    <div id="updBar" hidden><span>Вышла новая версия <b id="updVer"></b></span><button class="btn ghost small" id="updOpen">Скачать</button></div>
     <div class="tabs">
       <button class="tab active" data-view="shots">Снимки</button>
       <button class="tab" data-view="history">История</button>
@@ -177,6 +186,7 @@
           <label><input type="checkbox" id="optTwoStep"> текст вторым Ctrl+V автоматически</label>
           <label><input type="checkbox" id="autoClear"> очищать очередь после копирования</label>
           <label><input type="checkbox" id="pin" checked> панель поверх других окон</label>
+          <label title="Переключился на другое окно — незаконченный снимок прячется. Вернуться к нему — клавишей нового снимка"><input type="checkbox" id="optHideOnBlur" checked> сворачивать снимок при Alt+Tab</label>
           <div class="links"><a id="copyText" title="Скопировать только текст комментариев">скопировать только текст</a></div>
         </div>
         <div class="set">
@@ -184,6 +194,7 @@
           <div class="hk"><span>Новый снимок</span><button data-hk="capture"></button></div>
           <div class="hk"><span>Показать / скрыть панель</span><button data-hk="panel"></button></div>
           <div class="hk"><span>Скопировать всё</span><button data-hk="copy"></button></div>
+          <div class="hk"><span>Прошлая область</span><button data-hk="repeat" title="Снять ту же область, что в прошлый раз, и сразу открыть редактор"></button></div>
           <div class="hk"><span>Голос в редакторе</span><button data-hk="voice"></button></div>
           <div class="hint" id="hkHint">Нажми на кнопку и затем нужное сочетание. Esc — отмена.</div>
           <div class="links"><a id="hkReset">вернуть стандартные</a></div>
@@ -194,6 +205,10 @@
           <textarea id="dict" spellcheck="false"></textarea>
           <div class="hk"><span class="hint" id="dictHint"></span><span class="links"><a id="dictDefault">по умолчанию</a> <button class="btn ghost small" id="dictSave">Сохранить</button></span></div>
           <div class="hint">Распознавание речи: <span id="sttState" title="GigaAM v3, работает без интернета"></span></div>
+        </div>
+        <div class="set">
+          <h3>О программе</h3>
+          <div class="hk"><span class="hint" id="verInfo"></span><span class="links"><a id="updCheck">проверить обновления</a></span></div>
         </div>
       </div>
     </section>
